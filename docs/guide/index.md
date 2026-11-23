@@ -146,13 +146,14 @@ time.
 
 ## Quick open
 
-**File > Quick Open…** (⌘P) lists every file in the sidebar's folder above the prompt line. With
+**File > Quick Open…** (⌘P) lists the files in the sidebar's folder above the prompt line. With
 no folder open, quick open uses the folder of the file on show. Before you type, the list starts
 with your recent files and the files open in your cards. Type a few letters of the name, or a
 few words that each match part of the path, and the list ranks the best matches, favoring
 matches in the file name, at the starts of words and in runs. Each row shows the file's Finder
 icon, its name and its folder, with the matched letters in the accent color. The prompt line
-counts the files, like "3 of 4,512 files", or the matches while you type.
+counts the files, like "3 of 4,512 files", or the matches while you type. The list shows ten rows
+at a time and scrolls through the best 32 matches.
 
 - ↑ and ↓ pick a row, and Page Up and Page Down move ten rows.
 - Return opens the pick the usual way.
@@ -162,7 +163,10 @@ counts the files, like "3 of 4,512 files", or the matches while you type.
 - Escape closes the list.
 
 Quick open leaves out files and folders whose names start with a dot, unless **Show Hidden
-Files** is on (see Sidebar); even then it never lists `.git`.
+Files** is on (see Sidebar); even then it never lists `.git`. It also skips folders named
+`node_modules`, `zig-out`, `target`, `build`, `dist`, `DerivedData`, `Pods`, `__pycache__` and
+`vendor`, skips `Library` when the folder is your home folder, and doesn't follow links to
+folders. It stops looking after 100,000 files.
 
 ## Tabs
 
