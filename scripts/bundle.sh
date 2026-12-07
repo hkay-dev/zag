@@ -75,6 +75,21 @@ cat > "$app/Contents/Info.plist" <<EOF
     <dict>
       <key>CFBundleTypeRole</key><string>Editor</string>
       <key>LSHandlerRank</key><string>Alternate</string>
+      <!-- Claim exact text, source, config and diff types so Launch Services
+           ranks Zag alongside dedicated editors when no default is set. -->
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.plain-text</string><string>public.source-code</string>
+        <string>public.script</string><string>public.shell-script</string>
+        <string>public.patch-file</string><string>public.json</string>
+        <string>public.xml</string><string>public.yaml</string>
+        <string>public.toml</string><string>public.css</string>
+        <string>net.daringfireball.markdown</string><string>public.markdown</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
       <!-- Finder's Open With lists apps that claim a file's extension by name
            for files that macOS has no type for (.env.local, foo.env, build.zig);
            the public.data claim above covers none of them. -->
@@ -96,6 +111,16 @@ cat > "$app/Contents/Info.plist" <<EOF
         <string>jsonl</string><string>mdx</string><string>gradle</string><string>properties</string>
         <string>editorconfig</string><string>gitignore</string><string>gitattributes</string>
         <string>dockerignore</string><string>npmrc</string><string>log</string>
+        <string>c</string><string>h</string><string>cc</string><string>cpp</string>
+        <string>cxx</string><string>hpp</string><string>m</string><string>mm</string>
+        <string>swift</string><string>py</string><string>rb</string><string>sh</string>
+        <string>zsh</string><string>bash</string><string>diff</string><string>patch</string>
+        <string>md</string><string>markdown</string><string>txt</string><string>js</string>
+        <string>json</string><string>yaml</string><string>yml</string><string>xml</string>
+        <string>css</string><string>scss</string><string>sql</string><string>bashrc</string>
+        <string>bash_profile</string><string>zshrc</string><string>zprofile</string><string>zshenv</string>
+        <string>profile</string><string>gitconfig</string><string>gitmodules</string><string>dockerfile</string>
+        <string>makefile</string>
       </array>
     </dict>
   </array>
