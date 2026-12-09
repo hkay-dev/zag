@@ -325,6 +325,196 @@ pub fn best(paths: []const []const u8, q: []const u8, boosts: []const Boost, out
     return n;
 }
 
+pub const SearchOpts = struct {
+    /// Smart-case applies when this is false: matching is case-sensitive only if the query has an ASCII capital.
+    case_sensitive: bool = false,
+    /// Always ignores case, even when the query has a capital.
+    force_insensitive: bool = false,
+    whole_word: bool = false,
+};
+
+pub const Match = struct {
+    /// Index into `files.paths.items`.
+    file_index: u32,
+    /// 0-based line number in the file.
+    line: u32,
+    /// Byte offset of match start within the file.
+    offset: u32,
+    /// Byte length of the match.
+    len: u32,
+    /// Byte offset of match start within `preview`.
+    preview_match_start: u16,
+    /// Trimmed single-line preview slice (owned by `SearchResult.arena`).
+    preview: []const u8,
+};
+
+pub const SearchResult = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    matches: std.ArrayList(Match) = .empty,
+    files_searched: usize = 0,
+    files_matched: usize = 0,
+    capped: bool = false,
+    cancelled: bool = false,
+
+    pub fn deinit(r: *SearchResult) void {
+        r.matches.deinit(r.gpa);
+        r.arena.deinit();
+    }
+};
+
+pub const max_search_matches: usize = 2000;
+pub const max_search_file_bytes: usize = 4 * 1024 * 1024;
+const binary_probe = 8192;
+const preview_max = 160;
+
+fn isWordByte(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+/// First match of `q` in `data` at or after `from`, or null.
+fn findFrom(data: []const u8, from: usize, q: []const u8, sensitive: bool, whole_word: bool) ?usize {
+    var pos = from;
+    while (pos + q.len <= data.len) {
+        const at = if (sensitive)
+            std.mem.indexOfPos(u8, data, pos, q) orelse return null
+        else blk: {
+            const first = std.ascii.toLower(q[0]);
+            var i = pos;
+            while (i + q.len <= data.len) : (i += 1) {
+                if (std.ascii.toLower(data[i]) == first and std.ascii.eqlIgnoreCase(data[i .. i + q.len], q)) break :blk i;
+            }
+            return null;
+        };
+        if (!whole_word or ((at == 0 or !isWordByte(data[at - 1])) and (at + q.len == data.len or !isWordByte(data[at + q.len])))) return at;
+        pos = at + 1;
+    }
+    return null;
+}
+
+fn readFull(fd: c.fd_t, buf: []u8) bool {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = c.read(fd, buf.ptr + got, buf.len - got);
+        if (n <= 0) return false;
+        got += @intCast(n);
+    }
+    return true;
+}
+
+/// Builds the single-line preview for a match at `off`/`len` in `data`.
+fn makePreview(arena: Allocator, data: []const u8, off: usize, len: usize) !struct { text: []const u8, start: u16 } {
+    const ls = if (std.mem.lastIndexOfScalar(u8, data[0..off], '\n')) |i| i + 1 else 0;
+    var le = std.mem.indexOfScalarPos(u8, data, off + len, '\n') orelse data.len;
+    if (le > off + len and data[le - 1] == '\r') le -= 1;
+    // Never trim into the match itself.
+    var start = ls;
+    while (start < off and (data[start] == ' ' or data[start] == '\t')) start += 1;
+    var end = le;
+    if (end - start > preview_max) {
+        const before = (preview_max -| @min(len, preview_max)) / 2;
+        start = @max(start, off -| before);
+        while (start < off and (data[start] & 0xC0) == 0x80) start += 1;
+        end = @min(le, start + preview_max);
+        while (end > off + len and end < le and (data[end] & 0xC0) == 0x80) end -= 1;
+    }
+    const text = try arena.dupe(u8, data[start..end]);
+    return .{ .text = text, .start = @intCast(@min(off - start, std.math.maxInt(u16))) };
+}
+
+/// Searches `paths` (relative to `root`) for `query`. Skips non-regular,
+/// oversize and binary files. `cancel_gen` is checked before each file: when
+/// it no longer equals `expected_gen` the partial result is returned with
+/// `cancelled` set. One read buffer is reused for every file.
+pub fn searchFiles(
+    gpa: Allocator,
+    root: []const u8,
+    paths: []const []const u8,
+    query: []const u8,
+    opts: SearchOpts,
+    cancel_gen: ?*const std.atomic.Value(u64),
+    expected_gen: u64,
+) !SearchResult {
+    var res: SearchResult = .{ .gpa = gpa, .arena = .init(gpa) };
+    errdefer res.deinit();
+    if (query.len == 0) return res;
+    const root_z = try gpa.dupeSentinel(u8, root, 0);
+    defer gpa.free(root_z);
+    const root_fd = c.open(root_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    if (root_fd < 0) return error.OpenDirectoryFailed;
+    defer _ = c.close(root_fd);
+
+    var sensitive = opts.case_sensitive;
+    if (opts.force_insensitive) {
+        sensitive = false;
+    } else if (!sensitive) {
+        for (query) |ch| {
+            if (std.ascii.isUpper(ch)) sensitive = true;
+        }
+    }
+
+    var buf: []u8 = &.{};
+    defer gpa.free(buf);
+    var name_buf: [1024]u8 = undefined;
+    const arena = res.arena.allocator();
+
+    files: for (paths, 0..) |path, fi| {
+        if (cancel_gen) |g| if (g.load(.acquire) != expected_gen) {
+            res.cancelled = true;
+            break;
+        };
+        if (path.len >= name_buf.len or fi > std.math.maxInt(u32)) continue;
+        @memcpy(name_buf[0..path.len], path);
+        name_buf[path.len] = 0;
+        const fd = c.openat(root_fd, @ptrCast(&name_buf), .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true });
+        if (fd < 0) continue;
+        defer _ = c.close(fd);
+        var st: c.Stat = undefined;
+        if (c.fstat(fd, &st) != 0 or (st.mode & c.S.IFMT) != c.S.IFREG) continue;
+        if (st.size <= 0 or st.size > max_search_file_bytes) continue;
+        const size: usize = @intCast(st.size);
+        if (size < query.len) continue;
+        if (buf.len < size) {
+            gpa.free(buf);
+            buf = &.{};
+            buf = try gpa.alloc(u8, @max(size, 64 * 1024));
+        }
+        const probe = @min(size, binary_probe);
+        if (!readFull(fd, buf[0..probe])) continue;
+        if (std.mem.indexOfScalar(u8, buf[0..probe], 0) != null) continue;
+        if (!readFull(fd, buf[probe..size])) continue;
+        const data = buf[0..size];
+        res.files_searched += 1;
+
+        var matched_here = false;
+        var pos: usize = 0;
+        var line: u32 = 0;
+        var counted: usize = 0;
+        while (findFrom(data, pos, query, sensitive, opts.whole_word)) |at| {
+            if (res.matches.items.len >= max_search_matches) {
+                res.capped = true;
+                if (matched_here) res.files_matched += 1;
+                break :files;
+            }
+            for (data[counted..at]) |ch| line += @intFromBool(ch == '\n');
+            counted = at;
+            const pv = try makePreview(arena, data, at, query.len);
+            try res.matches.append(gpa, .{
+                .file_index = @intCast(fi),
+                .line = line,
+                .offset = @intCast(at),
+                .len = @intCast(query.len),
+                .preview_match_start = pv.start,
+                .preview = pv.text,
+            });
+            matched_here = true;
+            pos = at + query.len;
+        }
+        if (matched_here) res.files_matched += 1;
+    }
+    return res;
+}
+
 const t = std.testing;
 
 test "missing and non-directory roots fail instead of publishing empty scans" {
@@ -347,6 +537,23 @@ test "directory reading clears stale errno at EOF and reports read failure" {
     const root = try std.fmt.bufPrintSentinel(&buf, "/tmp/ze-finder-reader-{d}", .{c.getpid()}, 0);
     try t.expect(c.mkdir(root, 0o700) == 0);
     defer _ = c.rmdir(root);
+    // Populate enough entries to exceed one Darwin fdopendir directory buffer
+    // so closing fd before walk forces a real getdirentries syscall (EBADF).
+    const dir_fd = c.open(root, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    try t.expect(dir_fd >= 0);
+    defer _ = c.close(dir_fd);
+    for (0..64) |i| {
+        var nb: [32]u8 = undefined;
+        const nm = try std.fmt.bufPrintSentinel(&nb, "entry-{d:0>3}", .{i}, 0);
+        const efd = c.openat(dir_fd, nm, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+        try t.expect(efd >= 0);
+        _ = c.close(efd);
+    }
+    defer for (0..64) |i| {
+        var nb: [32]u8 = undefined;
+        const nm = std.fmt.bufPrintSentinel(&nb, "entry-{d:0>3}", .{i}, 0) catch continue;
+        _ = c.unlinkat(dir_fd, nm, 0);
+    };
     var partial: Files = .{ .gpa = t.allocator, .arena = .init(t.allocator) };
     defer partial.deinit();
     var pending: std.ArrayList(Pending) = .empty;
@@ -604,4 +811,187 @@ test "best counts all matches even beyond output capacity and skips below boost 
     var zero_out: [0]usize = undefined;
     try t.expectEqual(@as(usize, 0), best(&paths, "zig", &.{}, &zero_out, &matched));
     try t.expectEqual(@as(usize, 4), matched);
+}
+
+const SearchDir = struct {
+    path: [:0]const u8,
+    names: std.ArrayList([]const u8) = .empty,
+
+    fn init(comptime tag: []const u8) !SearchDir {
+        const path = try std.fmt.allocPrintSentinel(t.allocator, "/tmp/ze-finder-search-{s}-{d}", .{ tag, c.getpid() }, 0);
+        errdefer t.allocator.free(path);
+        _ = c.mkdir(path, 0o700);
+        return .{ .path = path };
+    }
+
+    fn put(d: *SearchDir, name: []const u8, content: []const u8) !void {
+        const full = try std.fmt.allocPrintSentinel(t.allocator, "{s}/{s}", .{ d.path, name }, 0);
+        defer t.allocator.free(full);
+        const fd = c.open(full, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+        try t.expect(fd >= 0);
+        defer _ = c.close(fd);
+        var off: usize = 0;
+        while (off < content.len) {
+            const n = c.write(fd, content.ptr + off, content.len - off);
+            try t.expect(n > 0);
+            off += @intCast(n);
+        }
+        try d.names.append(t.allocator, try t.allocator.dupe(u8, name));
+    }
+
+    fn deinit(d: *SearchDir) void {
+        for (d.names.items) |n| {
+            var buf: [256]u8 = undefined;
+            const full = std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ d.path, n }, 0) catch continue;
+            _ = c.unlink(full);
+            t.allocator.free(n);
+        }
+        d.names.deinit(t.allocator);
+        _ = c.rmdir(d.path);
+        t.allocator.free(d.path);
+    }
+};
+
+test "searchFiles finds literal matches with line and offset" {
+    var d = try SearchDir.init("literal");
+    defer d.deinit();
+    try d.put("a.txt", "one\ntwo needle\nthree\nneedle again needle\n");
+    try d.put("b.txt", "nothing here\n");
+    var r = try searchFiles(t.allocator, d.path, d.names.items, "needle", .{}, null, 0);
+    defer r.deinit();
+    try t.expectEqual(@as(usize, 3), r.matches.items.len);
+    try t.expectEqual(@as(usize, 2), r.files_searched);
+    try t.expectEqual(@as(usize, 1), r.files_matched);
+    try t.expect(!r.capped and !r.cancelled);
+    const m = r.matches.items;
+    try t.expectEqual(@as(u32, 1), m[0].line);
+    try t.expectEqual(@as(u32, 8), m[0].offset);
+    try t.expectEqual(@as(u32, 6), m[0].len);
+    try t.expectEqual(@as(u32, 3), m[1].line);
+    try t.expectEqual(@as(u32, 3), m[2].line);
+    try t.expectEqualStrings("two needle", m[0].preview);
+    try t.expectEqual(@as(u16, 4), m[0].preview_match_start);
+
+    var none = try searchFiles(t.allocator, d.path, d.names.items, "absent", .{}, null, 0);
+    defer none.deinit();
+    try t.expectEqual(@as(usize, 0), none.matches.items.len);
+    var empty = try searchFiles(t.allocator, d.path, d.names.items, "", .{}, null, 0);
+    defer empty.deinit();
+    try t.expectEqual(@as(usize, 0), empty.files_searched);
+}
+
+test "searchFiles case modes: smart-case, sensitive, forced insensitive" {
+    var d = try SearchDir.init("case");
+    defer d.deinit();
+    try d.put("a.txt", "Foo foo FOO\n");
+    var smart_lower = try searchFiles(t.allocator, d.path, d.names.items, "foo", .{}, null, 0);
+    defer smart_lower.deinit();
+    try t.expectEqual(@as(usize, 3), smart_lower.matches.items.len);
+    var smart_upper = try searchFiles(t.allocator, d.path, d.names.items, "Foo", .{}, null, 0);
+    defer smart_upper.deinit();
+    try t.expectEqual(@as(usize, 1), smart_upper.matches.items.len);
+    try t.expectEqual(@as(u32, 0), smart_upper.matches.items[0].offset);
+    var sensitive = try searchFiles(t.allocator, d.path, d.names.items, "foo", .{ .case_sensitive = true }, null, 0);
+    defer sensitive.deinit();
+    try t.expectEqual(@as(usize, 1), sensitive.matches.items.len);
+    try t.expectEqual(@as(u32, 4), sensitive.matches.items[0].offset);
+    var forced = try searchFiles(t.allocator, d.path, d.names.items, "Foo", .{ .force_insensitive = true }, null, 0);
+    defer forced.deinit();
+    try t.expectEqual(@as(usize, 3), forced.matches.items.len);
+}
+
+test "searchFiles whole word boundaries" {
+    var d = try SearchDir.init("word");
+    defer d.deinit();
+    try d.put("a.txt", "cat concat cat_x cat. (cat) catalog\ncat");
+    var any = try searchFiles(t.allocator, d.path, d.names.items, "cat", .{}, null, 0);
+    defer any.deinit();
+    try t.expectEqual(@as(usize, 7), any.matches.items.len);
+    var word = try searchFiles(t.allocator, d.path, d.names.items, "cat", .{ .whole_word = true }, null, 0);
+    defer word.deinit();
+    try t.expectEqual(@as(usize, 4), word.matches.items.len);
+    try t.expectEqual(@as(u32, 0), word.matches.items[0].offset);
+    try t.expectEqual(@as(u32, 17), word.matches.items[1].offset);
+    try t.expectEqual(@as(u32, 23), word.matches.items[2].offset);
+    try t.expectEqual(@as(u32, 1), word.matches.items[3].line);
+}
+
+test "searchFiles skips binary, oversize, missing and non-regular entries" {
+    var d = try SearchDir.init("skip");
+    defer d.deinit();
+    try d.put("bin.dat", "needle\x00needle");
+    try d.put("text.txt", "needle");
+    const big = try t.allocator.alloc(u8, max_search_file_bytes + 1);
+    defer t.allocator.free(big);
+    @memset(big, 'x');
+    @memcpy(big[0..6], "needle");
+    try d.put("big.txt", big);
+    const sub = try std.fmt.allocPrintSentinel(t.allocator, "{s}/sub", .{d.path}, 0);
+    defer t.allocator.free(sub);
+    try t.expect(c.mkdir(sub, 0o700) == 0);
+    defer _ = c.rmdir(sub);
+    const paths = [_][]const u8{ "bin.dat", "text.txt", "big.txt", "sub", "missing.txt" };
+    var r = try searchFiles(t.allocator, d.path, &paths, "needle", .{}, null, 0);
+    defer r.deinit();
+    try t.expectEqual(@as(usize, 1), r.matches.items.len);
+    try t.expectEqual(@as(u32, 1), r.matches.items[0].file_index);
+    try t.expectEqual(@as(usize, 1), r.files_searched);
+
+    try t.expectError(error.OpenDirectoryFailed, searchFiles(t.allocator, "/tmp/ze-finder-search-nope-dir", &paths, "x", .{}, null, 0));
+}
+
+test "searchFiles previews trim indentation and long lines" {
+    var d = try SearchDir.init("preview");
+    defer d.deinit();
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(t.allocator);
+    try long.appendNTimes(t.allocator, 'a', 400);
+    try long.appendSlice(t.allocator, "NEEDLE");
+    try long.appendNTimes(t.allocator, 'b', 400);
+    try long.append(t.allocator, '\n');
+    try d.put("a.txt", "\t  indented needle here\r\nnext\n");
+    try d.put("long.txt", long.items);
+    var r = try searchFiles(t.allocator, d.path, d.names.items, "needle", .{}, null, 0);
+    defer r.deinit();
+    try t.expectEqual(@as(usize, 2), r.matches.items.len);
+    const a = r.matches.items[0];
+    try t.expectEqualStrings("indented needle here", a.preview);
+    try t.expectEqual(@as(u16, 9), a.preview_match_start);
+    try t.expectEqualStrings("needle", a.preview[a.preview_match_start..][0..a.len]);
+    const l = r.matches.items[1];
+    try t.expect(l.preview.len <= preview_max);
+    try t.expectEqualStrings("NEEDLE", l.preview[l.preview_match_start..][0..l.len]);
+    try t.expectEqual(@as(u32, 400), l.offset);
+    try t.expectEqual(@as(u32, 0), l.line);
+}
+
+test "searchFiles caps matches" {
+    var d = try SearchDir.init("cap");
+    defer d.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(t.allocator);
+    for (0..max_search_matches + 50) |_| try body.appendSlice(t.allocator, "x\n");
+    try d.put("many.txt", body.items);
+    var r = try searchFiles(t.allocator, d.path, d.names.items, "x", .{}, null, 0);
+    defer r.deinit();
+    try t.expectEqual(max_search_matches, r.matches.items.len);
+    try t.expect(r.capped);
+    try t.expectEqual(@as(usize, 1), r.files_matched);
+    try t.expectEqual(@as(u32, max_search_matches - 1), r.matches.items[max_search_matches - 1].line);
+}
+
+test "searchFiles stops when the generation changes" {
+    var d = try SearchDir.init("cancel");
+    defer d.deinit();
+    try d.put("a.txt", "needle");
+    try d.put("b.txt", "needle");
+    var gen = std.atomic.Value(u64).init(2);
+    var stale = try searchFiles(t.allocator, d.path, d.names.items, "needle", .{}, &gen, 1);
+    defer stale.deinit();
+    try t.expect(stale.cancelled);
+    try t.expectEqual(@as(usize, 0), stale.files_searched);
+    var live = try searchFiles(t.allocator, d.path, d.names.items, "needle", .{}, &gen, 2);
+    defer live.deinit();
+    try t.expect(!live.cancelled);
+    try t.expectEqual(@as(usize, 2), live.matches.items.len);
 }

@@ -314,10 +314,10 @@ fn outlineOf(w: *Win) Id {
 }
 
 fn rowOf(w: *Win, i: usize) Id {
-    const obj = element(.row, @intFromPtr(w), hashRel(ax.rows()[i].rel), outlineOf(w));
+    const obj = element(.row, @intFromPtr(w), hashRel(ax.rows(w)[i].rel), outlineOf(w));
     if (obj != null) {
         slot(obj, .idx).* = i;
-        slot(obj, .gen).* = ax.treeGen();
+        slot(obj, .gen).* = ax.treeGen(w);
     }
     return obj;
 }
@@ -419,15 +419,14 @@ fn advance(t: []const u8, from: usize, n: usize) usize {
 /// UTF-16 units before byte `pos`, a character's start: the line's offset
 /// from the buffer's table, plus a walk within the line.
 fn unitsTo(b: *buffer.Buffer, pos: usize) usize {
-    const t = b.text.items;
-    const u = b.unitStarts(gpa) catch return buffer.utf16Units(t, 0, pos);
+    const u = b.unitStarts(gpa) catch return b.utf16UnitsRange(0, pos);
     const k = b.lineOf(pos);
-    return u[k] + buffer.utf16Units(t, b.lineStart(k), pos);
+    return u[k] + b.utf16UnitsRange(b.lineStart(k), pos);
 }
 
 /// The byte `n` UTF-16 units into the text, at a character's start.
 fn byteAt(b: *buffer.Buffer, n: usize) usize {
-    const t = b.text.items;
+    const t = b.flat();
     const u = b.unitStarts(gpa) catch return advance(t, 0, n);
     const k = buffer.lastAtMost(u, n);
     return advance(t, b.lineStart(k), n - u[k]);
@@ -491,8 +490,8 @@ fn textValue(self: Id, _: Sel) callconv(.c) Id {
 
 fn textCount(self: Id, _: Sel) callconv(.c) isize {
     const d = docOf(self) orelse return 0;
-    const b = &d.file.ed.buf;
-    return @intCast(unitsTo(b, b.text.items.len));
+    const b = d.file.ed.buf;
+    return @intCast(unitsTo(b, b.len()));
 }
 
 fn selText(self: Id, _: Sel) callconv(.c) Id {
@@ -504,7 +503,7 @@ fn selText(self: Id, _: Sel) callconv(.c) Id {
 fn selRange(self: Id, _: Sel) callconv(.c) Range {
     const d = docOf(self) orelse return .{};
     const s = d.file.ed.sel();
-    return toRange(&d.file.ed.buf, s[0], s[1]);
+    return toRange(d.file.ed.buf, s[0], s[1]);
 }
 
 fn selRanges(self: Id, _: Sel) callconv(.c) Id {
@@ -515,7 +514,7 @@ fn selRanges(self: Id, _: Sel) callconv(.c) Id {
 /// VoiceOver moves the caret or selects.
 fn setSelRange(self: Id, _: Sel, r: Range) callconv(.c) void {
     const d = docOf(self) orelse return;
-    const b = toBytes(&d.file.ed.buf, r);
+    const b = toBytes(d.file.ed.buf, r);
     ax.select(d, b[0], b[1]);
 }
 
@@ -527,20 +526,20 @@ fn caretLine(self: Id, _: Sel) callconv(.c) isize {
 fn visibleRange(self: Id, _: Sel) callconv(.c) Range {
     const d = docOf(self) orelse return .{};
     const v = ax.visible(d) orelse return .{};
-    return toRange(&d.file.ed.buf, v[0], @max(v[0], v[1]));
+    return toRange(d.file.ed.buf, v[0], @max(v[0], v[1]));
 }
 
 fn lineForIndex(self: Id, _: Sel, i: isize) callconv(.c) isize {
     const d = docOf(self) orelse return 0;
     if (i < 0) return 0;
-    return @intCast(d.file.ed.buf.lineOf(byteAt(&d.file.ed.buf, @intCast(i))));
+    return @intCast(d.file.ed.buf.lineOf(byteAt(d.file.ed.buf, @intCast(i))));
 }
 
 /// Line `n` with its line break, as NSTextView gives it.
 fn rangeForLine(self: Id, _: Sel, n: isize) callconv(.c) Range {
     const d = docOf(self) orelse return .{};
-    const b = &d.file.ed.buf;
-    if (n < 0 or @as(usize, @intCast(n)) >= b.lines()) return .{ .loc = unitsTo(b, b.text.items.len) };
+    const b = d.file.ed.buf;
+    if (n < 0 or @as(usize, @intCast(n)) >= b.lines()) return .{ .loc = unitsTo(b, b.len()) };
     const k: usize = @intCast(n);
     return toRange(b, b.lineStart(k), b.lineStop(k));
 }
@@ -548,7 +547,7 @@ fn rangeForLine(self: Id, _: Sel, n: isize) callconv(.c) Range {
 fn stringForRange(self: Id, _: Sel, r: Range) callconv(.c) Id {
     const d = docOf(self) orelse return objc.str("");
     const t = d.file.ed.text();
-    const b = toBytes(&d.file.ed.buf, r);
+    const b = toBytes(d.file.ed.buf, r);
     return nsText(t[b[0]..b[1]]);
 }
 
@@ -561,7 +560,7 @@ fn attributedForRange(self: Id, _: Sel, r: Range) callconv(.c) Id {
 fn frameForRange(self: Id, _: Sel, r: Range) callconv(.c) Rect {
     const d = docOf(self) orelse return .{};
     const t = d.file.ed.text();
-    const b = toBytes(&d.file.ed.buf, r);
+    const b = toBytes(d.file.ed.buf, r);
     const a = ax.cell(d, b[0]) orelse return .{};
     if (b[1] == b[0]) return screen(d.win.view, a);
     const z = ax.cell(d, editor.prevChar(t, b[1])) orelse return .{};
@@ -571,7 +570,7 @@ fn frameForRange(self: Id, _: Sel, r: Range) callconv(.c) Rect {
 }
 
 fn charRange(d: *Doc, pos: usize) Range {
-    return toRange(&d.file.ed.buf, pos, editor.nextChar(d.file.ed.text(), pos));
+    return toRange(d.file.ed.buf, pos, editor.nextChar(d.file.ed.text(), pos));
 }
 
 /// The character under screen point `p`.
@@ -583,7 +582,7 @@ fn rangeForPosition(self: Id, _: Sel, p: Point) callconv(.c) Range {
 /// The whole character that unit `i` falls in.
 fn rangeForIndex(self: Id, _: Sel, i: isize) callconv(.c) Range {
     const d = docOf(self) orelse return .{};
-    return charRange(d, byteAt(&d.file.ed.buf, @intCast(@max(i, 0))));
+    return charRange(d, byteAt(d.file.ed.buf, @intCast(@max(i, 0))));
 }
 
 /// The text has one style for VoiceOver: all of it.
@@ -659,8 +658,9 @@ fn outlineFrame(self: Id, _: Sel) callconv(.c) Rect {
     return screen(w.view, ax.sideRect(w));
 }
 
-fn outlineLabel(_: Id, _: Sel) callconv(.c) Id {
-    return objc.str(std.fs.path.basename(view.root orelse ""));
+fn outlineLabel(self: Id, _: Sel) callconv(.c) Id {
+    const w = winOf(self) orelse return objc.str("");
+    return objc.str(std.fs.path.basename(ax.root(w) orelse ""));
 }
 
 fn outlineChildren(self: Id, _: Sel) callconv(.c) Id {
@@ -669,10 +669,10 @@ fn outlineChildren(self: Id, _: Sel) callconv(.c) Id {
     if (!ax.sidebar(w)) return list;
     stamp +%= 1;
     const parent = outlineOf(w);
-    const rows = ax.rows();
+    const rows = ax.rows(w);
     const old_len = held.items.len;
     const owner = @intFromPtr(w);
-    const gen = ax.treeGen();
+    const gen = ax.treeGen(w);
     for (rows, 0..) |row, i| {
         const key = hashRel(row.rel);
         const k: Key = .{ .kind = .row, .owner = owner, .key = key };
@@ -704,16 +704,16 @@ fn outlineChildren(self: Id, _: Sel) callconv(.c) Id {
 fn outlineSelected(self: Id, _: Sel) callconv(.c) Id {
     const list = array();
     const w = winOf(self) orelse return list;
-    if (w.sel.row) |i| if (i < ax.rows().len) add(list, rowOf(w, i));
+    if (w.sel.row) |i| if (i < ax.rows(w).len) add(list, rowOf(w, i));
     return list;
 }
 
 /// The row's place in the tree now, or null once it's gone.
 fn rowAt(self: Id) ?struct { w: *Win, i: usize } {
     const w = winOf(self) orelse return null;
-    const rows = ax.rows();
+    const rows = ax.rows(w);
     const i = slot(self, .idx).*;
-    const gen = ax.treeGen();
+    const gen = ax.treeGen(w);
     if (slot(self, .gen).* == gen and i < rows.len) return .{ .w = w, .i = i };
     const key = slot(self, .key).*;
     if (i < rows.len and hashRel(rows[i].rel) == key) {
@@ -735,7 +735,7 @@ fn rowFrame(self: Id, _: Sel) callconv(.c) Rect {
 
 fn rowLabel(self: Id, _: Sel) callconv(.c) Id {
     const r = rowAt(self) orelse return objc.str("");
-    const row = ax.rows()[r.i];
+    const row = ax.rows(r.w)[r.i];
     return objc.str(row.rel[row.base..]);
 }
 
@@ -746,12 +746,12 @@ fn rowIndex(self: Id, _: Sel) callconv(.c) isize {
 
 fn rowLevel(self: Id, _: Sel) callconv(.c) isize {
     const r = rowAt(self) orelse return 0;
-    return ax.rows()[r.i].depth;
+    return ax.rows(r.w)[r.i].depth;
 }
 
 fn rowOpen(self: Id, _: Sel) callconv(.c) bool {
     const r = rowAt(self) orelse return false;
-    return ax.rowOpen(r.i);
+    return ax.rowOpen(r.w, r.i);
 }
 
 fn rowSelected(self: Id, _: Sel) callconv(.c) bool {
@@ -761,5 +761,5 @@ fn rowSelected(self: Id, _: Sel) callconv(.c) bool {
 
 fn rowPress(self: Id, _: Sel) callconv(.c) bool {
     const r = rowAt(self) orelse return false;
-    return ax.pressRow(r.w, ax.rows()[r.i].rel);
+    return ax.pressRow(r.w, ax.rows(r.w)[r.i].rel);
 }

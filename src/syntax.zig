@@ -158,7 +158,8 @@ const dart: Lang = .{ .line_comment = "//", .block_comment = true, .triple = tru
 
 const diff: Lang = .{ .diff = true, .exts = kw("diff patch") };
 const data: Lang = .{ .keys = true, .exts = kw("json jsonl ndjson"), .keywords = kw("true false null") };
-const hash_data: Lang = .{ .line_comment = "#", .hash_boundary = .whitespace, .keys = true, .exts = kw("yaml yml ini conf gitignore gitattributes env"), .keywords = kw("true false null") };
+const hash_data: Lang = .{ .line_comment = "#", .hash_boundary = .whitespace, .keys = true, .exts = kw("ini conf gitignore gitattributes env"), .keywords = kw("true false null") };
+const yaml: Lang = .{ .line_comment = "#", .hash_boundary = .whitespace, .keys = true, .exts = kw("yaml yml"), .keywords = kw("true false null") };
 const toml: Lang = .{ .line_comment = "#", .keys = true, .exts = kw("toml"), .keywords = kw("true false null") };
 const css: Lang = .{ .block_comment = true, .keys = true, .exts = kw("css") };
 const markdown: Lang = .{ .markdown = true, .exts = kw("md markdown") };
@@ -181,7 +182,7 @@ pub const languages = [_]struct { name: []const u8, lang: *const Lang }{
     .{ .name = "Shell", .lang = &shell },       .{ .name = "SQL", .lang = &sql },
     .{ .name = "Swift", .lang = &swift },       .{ .name = "TOML", .lang = &toml },
     .{ .name = "TypeScript", .lang = &js },     .{ .name = "XML", .lang = &html },
-    .{ .name = "YAML", .lang = &hash_data },    .{ .name = "Zig", .lang = &zig },
+    .{ .name = "YAML", .lang = &yaml },         .{ .name = "Zig", .lang = &zig },
 };
 
 /// The language for a Markdown code fence info string, in any case.

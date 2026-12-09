@@ -52,7 +52,7 @@ pub fn start() void {
 /// Right after launch: open the files, size the window and draw it once,
 /// which ends the launch number, then let things settle before the script.
 fn begin(self: Id, _: Sel, _: Id) callconv(.c) void {
-    if (std.c.getenv("ZE_BENCH_ROOT")) |r| if (view.gpa.dupe(u8, std.mem.span(r))) |dir| view.setRoot(dir) else |_| {};
+    if (std.c.getenv("ZE_BENCH_ROOT")) |r| if (view.gpa.dupe(u8, std.mem.span(r))) |dir| view.setRoot(benchWin(), dir) else |_| {};
     if (std.c.getenv("ZE_BENCH_FILES")) |fs| {
         var it = std.mem.splitScalar(u8, std.mem.span(fs), ':');
         while (it.next()) |p| {
@@ -197,8 +197,9 @@ fn run(self: Id, _: Sel, _: Id) callconv(.c) void {
             if (std.c.getenv("ZE_BENCH_QUICKOPEN_ROOT")) |r| {
                 quick_root = std.mem.span(r);
                 // setRoot frees the old root, so retain an owned copy.
-                saved_root = if (view.root) |root| view.gpa.dupe(u8, root) catch fail("no memory") else null;
-                view.setRoot(view.gpa.dupe(u8, quick_root) catch fail("no memory"));
+                const w = benchWin();
+                saved_root = if (w.root) |root| view.gpa.dupe(u8, root) catch fail("no memory") else null;
+                view.setRoot(w, view.gpa.dupe(u8, quick_root) catch fail("no memory"));
                 advance(.quick, 30);
             } else advance(.done, 0);
         },
@@ -220,7 +221,7 @@ fn run(self: Id, _: Sel, _: Id) callconv(.c) void {
             if (index == 20) advance(.done, 0);
         },
         .done => {
-            if (saved_root) |root| view.setRoot(root);
+            if (saved_root) |root| view.setRoot(benchWin(), root);
             complete();
         },
     }
@@ -310,6 +311,11 @@ fn findView() void {
         }
     }
     fail("no ze view");
+}
+
+/// The window whose folder the benchmark sets: the front one.
+fn benchWin() *view.ax.Window {
+    return (view.keyDoc() orelse fail("no benchmark window")).win;
 }
 
 fn seconds(tv: std.c.timeval) f64 {

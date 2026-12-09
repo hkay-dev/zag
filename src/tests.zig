@@ -7,4 +7,9 @@ test {
     _ = @import("tree.zig");
     _ = @import("settings.zig");
     _ = @import("preview.zig");
+    _ = @import("editorconfig.zig");
+    _ = @import("diff.zig");
+    _ = @import("symbols.zig");
+    _ = @import("fold.zig");
+    _ = @import("regex.zig");
 }

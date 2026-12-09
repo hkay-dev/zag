@@ -2,35 +2,107 @@
 //! nothing about windows or drawing.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Buffer = @import("buffer.zig").Buffer;
+const buffer = @import("buffer.zig");
+const Buffer = buffer.Buffer;
+const regex = @import("regex.zig");
 
 /// Columns between tab stops when an editor doesn't set its own.
 pub const default_tab_width = 4;
 const spaces: [256]u8 = @splat(' ');
 
 pub const Motion = enum { left, right, word_left, word_right, home, end, line_start, line_end, top, bottom };
-pub const IndentMarks = struct { tab: bool = false, two: bool = false, four: bool = false };
+/// What a file's leading white space shows: tab-indented lines at least as
+/// many as space-indented ones (`tab`), or else the columns one space
+/// indent step takes (`spaces`). Null `spaces` and no `tab` when the file
+/// shows no indent of its own.
+pub const IndentMarks = struct { tab: bool = false, spaces: ?u8 = null };
 pub const JsonResult = union(enum) { ok: [2]usize, empty, bad: struct { at: usize, end: bool } };
+/// A match's byte range.
+pub const Match = regex.Match;
+/// One caret: where its selection started, where it is, and the display
+/// column up and down try to keep.
+pub const Caret = struct { anchor: usize, cur: usize, want: ?usize = null };
+pub const SortMode = enum { asc, desc, asc_ci, numeric };
+pub const CaseMode = enum { upper, lower, title };
+/// Copied text, and whether it is whole lines copied from an empty selection.
+pub const Clip = struct { text: []u8, whole_line: bool };
+
+/// How many lines `indentMarks` reads.
+const indent_scan_lines = 2000;
+/// Most carets `selectAllOccurrences` makes.
+pub const max_carets = 1000;
+
+/// The last tag an editor took; see `Editor.tag`.
+var tags: u32 = 0;
+
+fn newTag() u32 {
+    tags +%= 1;
+    if (tags == 0) tags = 1;
+    return tags;
+}
 
 pub fn indentMarks(b: *const Buffer) IndentMarks {
-    var m: IndentMarks = .{};
-    const t = b.text.items;
-    for (b.starts.items[1..]) |s| {
-        const rest = t[s..];
-        if (rest.len == 0) continue;
-        if (rest[0] == '\t') {
-            m.tab = true;
-        } else if (rest.len >= 2 and rest[0] == ' ' and rest[1] == ' ') {
-            m.two = true;
-            if (rest.len >= 4 and rest[2] == ' ' and rest[3] == ' ') m.four = true;
+    var tabs: usize = 0;
+    var spaced: usize = 0;
+    // How often each step of 1 to 8 columns separates neighboring lines.
+    var steps: [9]usize = @splat(0);
+    // Indent of the last non-blank line; null after one that starts with a tab.
+    var prev: ?usize = 0;
+    for (0..@min(b.lines(), indent_scan_lines)) |i| {
+        const l = b.line(i);
+        const ws = leadingWs(l);
+        if (ws == l.len) continue;
+        if (std.mem.indexOfScalar(u8, l[0..ws], '\t') != null) {
+            if (l[0] == '\t') tabs += 1;
+            prev = null;
+            continue;
         }
-        if (m.tab and m.two and m.four) break;
+        if (ws > 0) spaced += 1;
+        if (prev) |p| {
+            const d = if (ws > p) ws - p else p - ws;
+            if (d < steps.len) steps[d] += 1;
+        }
+        prev = ws;
     }
-    return m;
+    if (tabs > 0 and tabs >= spaced) return .{ .tab = true };
+    if (spaced == 0) return .{};
+    // The most common step wins; ties go to the more usual width.
+    var best: u8 = 0;
+    for ([_]u8{ 4, 2, 8, 3, 6, 5, 7 }) |d| {
+        if (steps[d] > 0 and (best == 0 or steps[d] > steps[best])) best = d;
+    }
+    return .{ .spaces = if (best == 0) null else best };
+}
+
+/// A byte slice read through the calls a Buffer answers, so the same
+/// motion code serves both.
+const Bytes = struct {
+    s: []const u8,
+    fn len(b: Bytes) usize {
+        return b.s.len;
+    }
+    fn byteAt(b: Bytes, i: usize) u8 {
+        return b.s[i];
+    }
+};
+
+/// One replacement in a multi-caret edit: `start..end` becomes `new`, and
+/// the caret lands at `anchor` and `cur` bytes into `new`.
+const Plan = struct { start: usize, end: usize, new: []const u8 = "", anchor: usize = 0, cur: usize = 0 };
+
+/// One replacement whose carets follow the text around it.
+const Change = struct { start: usize, end: usize, new: []const u8 };
+
+/// Every caret in document order, and which one is the primary.
+const Carets = struct { list: []Caret, primary: usize };
+
+fn span(c: Caret) [2]usize {
+    return .{ @min(c.anchor, c.cur), @max(c.anchor, c.cur) };
 }
 
 pub const Editor = struct {
-    buf: Buffer,
+    /// The text, which other editors may share (see `initShared`).
+    buf: *Buffer,
     cur: usize = 0,
     anchor: usize = 0,
     /// Display column that up/down try to keep.
@@ -41,36 +113,156 @@ pub const Editor = struct {
     eol: []const u8 = "\n",
     /// Columns between tab stops, and the width of one spaces indent.
     tab_width: u8 = default_tab_width,
+    /// The file's own text showed `indent`, so settings shouldn't replace it.
+    detected_indent: bool = false,
+    /// Carets besides the primary one, in document order, never
+    /// overlapping each other or the primary.
+    extra: std.ArrayList(Caret) = .empty,
+    /// Selections `expandSelection` grew from, newest last.
+    sel_stack: std.ArrayList([2]usize) = .empty,
+    /// Where `addNextOccurrence` searches next; null once anything else
+    /// moves a caret.
+    next_from: ?usize = null,
+    /// Names this editor's edits in its buffer's journal.
+    tag: u32 = 0,
+    /// The buffer's `changes` this editor's carets last caught up with.
+    seen: u64 = 0,
 
     pub fn init(gpa: Allocator, bytes: []const u8) !Editor {
         return initOwned(gpa, try gpa.dupe(u8, bytes));
     }
 
     pub fn initOwned(gpa: Allocator, bytes: []u8) !Editor {
-        var e: Editor = .{ .buf = try Buffer.initOwned(gpa, bytes) };
+        var e: Editor = .{ .buf = try Buffer.createOwned(gpa, bytes), .tag = newTag() };
         e.detectStyle();
         return e;
+    }
+
+    /// Another editor on `buf`, with its own carets and selection history.
+    /// Edits through either show in both; see `follow`.
+    pub fn initShared(buf: *Buffer) Editor {
+        var e: Editor = .{ .buf = buf.retain(), .tag = newTag(), .seen = buf.changes };
+        e.detectStyle();
+        return e;
+    }
+
+    /// The buffer, with the edits made through it from here on named as
+    /// this editor's.
+    pub fn authored(e: *Editor) *Buffer {
+        e.buf.author = e.tag;
+        return e.buf;
+    }
+
+    /// Moves the carets past the edits that other editors sharing the
+    /// buffer made since this one last looked. Too far behind to replay
+    /// them, it just keeps the carets inside the text.
+    pub fn follow(e: *Editor) void {
+        const b = e.buf;
+        if (e.seen == b.changes) return;
+        // Alone on its buffer, it made every change since itself.
+        if (b.refs == 1) {
+            e.seen = b.changes;
+            return;
+        }
+        if (b.changes - e.seen > buffer.journal_len) {
+            e.settleCarets();
+        } else {
+            var shifted = false;
+            while (e.seen < b.changes) : (e.seen += 1) {
+                const c = b.changeAt(e.seen).?;
+                if (c.author == e.tag) continue;
+                e.shiftCarets(c.pos, c.old_len, c.new_len);
+                shifted = true;
+            }
+            if (shifted) e.settleCarets();
+        }
+        e.seen = b.changes;
+    }
+
+    /// Whether another editor holds this one's buffer too.
+    pub fn isShared(e: *const Editor) bool {
+        return e.buf.refs > 1;
+    }
+
+    /// Moves every caret past an edit another editor on the same buffer
+    /// made: `old_len` bytes at `pos` became `new_len` bytes. Carets inside
+    /// the replaced bytes go to its start.
+    pub fn adjustForExternalEdit(e: *Editor, pos: usize, old_len: usize, new_len: usize) void {
+        e.shiftCarets(pos, old_len, new_len);
+        e.settleCarets();
+    }
+
+    /// Where a caret at `p` lands after `old_len` bytes at `pos` became
+    /// `new_len` bytes. Pure offset arithmetic: no clamping to the buffer,
+    /// which already holds later edits while a journal replays.
+    fn shiftPos(p: usize, pos: usize, old_len: usize, new_len: usize) usize {
+        const end = pos + old_len;
+        if (p <= pos) return p;
+        if (p >= end) return p - old_len + new_len;
+        return pos;
+    }
+
+    /// Shifts every caret past one edit, leaving them unclamped until
+    /// `settleCarets`.
+    fn shiftCarets(e: *Editor, pos: usize, old_len: usize, new_len: usize) void {
+        e.anchor = shiftPos(e.anchor, pos, old_len, new_len);
+        e.cur = shiftPos(e.cur, pos, old_len, new_len);
+        for (e.extra.items) |*c| {
+            c.anchor = shiftPos(c.anchor, pos, old_len, new_len);
+            c.cur = shiftPos(c.cur, pos, old_len, new_len);
+        }
+    }
+
+    /// Puts shifted carets inside the buffer on character starts and drops
+    /// the state that depended on where they were.
+    fn settleCarets(e: *Editor) void {
+        const n = e.buf.len();
+        e.anchor = charStartBuf(e.buf, @min(e.anchor, n));
+        e.cur = charStartBuf(e.buf, @min(e.cur, n));
+        for (e.extra.items) |*c| {
+            c.anchor = charStartBuf(e.buf, @min(c.anchor, n));
+            c.cur = charStartBuf(e.buf, @min(c.cur, n));
+        }
+        e.want = null;
+        e.typing = false;
+        e.sel_stack.clearRetainingCapacity();
+        e.next_from = null;
+        e.normalize();
     }
 
     /// Picks the line ending and indent that Return and Tab insert from the
     /// file's own text.
     fn detectStyle(e: *Editor) void {
-        const b = &e.buf;
+        const b = e.buf;
         e.eol = "\n";
-        if (b.starts.items.len > 1) {
-            const nl = b.starts.items[1] - 1;
-            if (nl > 0 and b.text.items[nl - 1] == '\r') e.eol = "\r\n";
+        if (b.lines() > 1) {
+            const nl = b.lineStart(1) - 1;
+            if (nl > 0 and b.byteAt(nl - 1) == '\r') e.eol = "\r\n";
         }
         const m = indentMarks(b);
-        e.indent = if (m.tab and !m.four) "\t" else "    ";
+        e.detected_indent = m.tab or m.spaces != null;
+        if (m.tab) {
+            e.indent = "\t";
+        } else if (m.spaces) |n| {
+            e.indent = spaces[0..n];
+            e.tab_width = n;
+        } else e.indent = "    ";
     }
 
     pub fn deinit(e: *Editor, gpa: Allocator) void {
-        e.buf.deinit(gpa);
+        e.extra.deinit(gpa);
+        e.sel_stack.deinit(gpa);
+        e.buf.release(gpa);
     }
 
-    pub fn text(e: *const Editor) []const u8 {
-        return e.buf.text.items;
+    pub fn len(e: *const Editor) usize {
+        return e.buf.len();
+    }
+
+    /// The whole text as one slice, valid until the next edit. Moves the
+    /// buffer's gap, so typing and caret motion read through `buf` instead.
+    pub fn text(e: *Editor) []const u8 {
+        return e.buf.flat();
     }
 
     pub fn sel(e: *const Editor) [2]usize {
@@ -81,62 +273,329 @@ pub const Editor = struct {
         return e.cur != e.anchor;
     }
 
+    /// Sets the one selection, dropping every other caret.
     pub fn select(e: *Editor, anchor: usize, cur: usize) void {
-        e.anchor = charStart(e.text(), anchor);
-        e.cur = charStart(e.text(), cur);
+        e.extra.clearRetainingCapacity();
+        e.place(anchor, cur);
+    }
+
+    /// Sets the primary selection and keeps the other carets.
+    fn place(e: *Editor, anchor: usize, cur: usize) void {
+        e.anchor = charStartBuf(e.buf, anchor);
+        e.cur = charStartBuf(e.buf, cur);
         e.want = null;
         e.typing = false;
+        e.sel_stack.clearRetainingCapacity();
+        e.next_from = null;
     }
 
     pub fn moveTo(e: *Editor, pos: usize, extend: bool) void {
         e.select(if (extend) e.anchor else pos, pos);
     }
 
-    pub fn move(e: *Editor, m: Motion, extend: bool) void {
-        if (!extend and e.hasSel() and (m == .left or m == .right)) {
-            const s = e.sel();
-            return e.select(s[@intFromBool(m == .right)], s[@intFromBool(m == .right)]);
-        }
-        e.moveTo(e.target(m), extend);
+    fn primary(e: *const Editor) Caret {
+        return .{ .anchor = e.anchor, .cur = e.cur, .want = e.want };
     }
 
-    fn target(e: *const Editor, m: Motion) usize {
-        const b = &e.buf;
-        const t = e.text();
-        const row = b.lineOf(e.cur);
+    pub fn hasMulti(e: *const Editor) bool {
+        return e.extra.items.len > 0;
+    }
+
+    pub fn clearExtra(e: *Editor) void {
+        e.extra.clearRetainingCapacity();
+    }
+
+    pub fn caretCount(e: *const Editor) usize {
+        return 1 + e.extra.items.len;
+    }
+
+    /// Caret `idx`: 0 is the primary, the rest the others in document order.
+    pub fn caretAt(e: *const Editor, idx: usize) Caret {
+        return if (idx == 0) e.primary() else e.extra.items[idx - 1];
+    }
+
+    pub fn move(e: *Editor, m: Motion, extend: bool) void {
+        if (e.hasMulti()) {
+            for (e.extra.items) |*c| c.* = e.moved(c.*, m, extend);
+            const p = e.moved(e.primary(), m, extend);
+            e.anchor = p.anchor;
+            e.cur = p.cur;
+            e.settle();
+            return;
+        }
+        const c = e.moved(e.primary(), m, extend);
+        e.select(c.anchor, c.cur);
+    }
+
+    /// Where motion `m` takes caret `c`.
+    fn moved(e: *const Editor, c: Caret, m: Motion, extend: bool) Caret {
+        if (!extend and c.anchor != c.cur and (m == .left or m == .right)) {
+            const p = span(c)[@intFromBool(m == .right)];
+            return .{ .anchor = p, .cur = p };
+        }
+        const p = e.targetAt(c.cur, m);
+        return .{ .anchor = if (extend) c.anchor else p, .cur = p };
+    }
+
+    /// Moves every caret `delta_lines` lines down (up when negative),
+    /// keeping each one's display column, and merges carets that meet.
+    pub fn moveVert(e: *Editor, delta_lines: isize, extend: bool) void {
+        for (e.extra.items) |*c| c.* = e.vertical(c.*, delta_lines, extend);
+        const p = e.vertical(e.primary(), delta_lines, extend);
+        e.anchor = p.anchor;
+        e.cur = p.cur;
+        e.typing = false;
+        e.sel_stack.clearRetainingCapacity();
+        e.next_from = null;
+        e.normalize();
+        e.want = p.want;
+    }
+
+    fn vertical(e: *const Editor, c: Caret, delta: isize, extend: bool) Caret {
+        const b = e.buf;
+        const tw = e.tabWidth();
+        const row = b.lineOf(c.cur);
+        const col = c.want orelse colOf(b.line(row), 0, 0, c.cur - b.lineStart(row), tw);
+        const to = @as(isize, @intCast(row)) + delta;
+        const p = if (to < 0) 0 else if (to >= @as(isize, @intCast(b.lines()))) b.len() else blk: {
+            const r: usize = @intCast(to);
+            break :blk b.lineStart(r) + byteAtCol(b.line(r), @floatFromInt(col), tw);
+        };
+        return .{ .anchor = if (extend) c.anchor else p, .cur = p, .want = col };
+    }
+
+    fn targetAt(e: *const Editor, cur: usize, m: Motion) usize {
+        const b = e.buf;
+        const row = b.lineOf(cur);
         return switch (m) {
-            .left => if (e.cur == b.lineStart(row) and row > 0) b.lineEnd(row - 1) else prevCluster(t, e.cur),
-            .right => if (e.cur == b.lineEnd(row) and row + 1 < b.lines()) b.lineStart(row + 1) else nextCluster(t, e.cur),
-            .word_left => wordLeft(t, e.cur),
-            .word_right => wordRight(t, e.cur),
+            .left => if (cur == b.lineStart(row) and row > 0) b.lineEnd(row - 1) else prevClusterBuf(b, cur),
+            .right => if (cur == b.lineEnd(row) and row + 1 < b.lines()) b.lineStart(row + 1) else nextClusterBuf(b, cur),
+            .word_left => wordLeftBuf(b, cur),
+            .word_right => wordRightBuf(b, cur),
             .home => blk: {
                 const ls = b.lineStart(row);
-                var nb = ls;
-                while (nb < b.lineEnd(row) and (t[nb] == ' ' or t[nb] == '\t')) nb += 1;
-                break :blk if (e.cur == nb) ls else nb;
+                const nb = ls + leadingWs(b.line(row));
+                break :blk if (cur == nb) ls else nb;
             },
             .line_start => b.lineStart(row),
             .end, .line_end => b.lineEnd(row),
             .top => 0,
-            .bottom => t.len,
+            .bottom => b.len(),
         };
     }
 
-    /// Replaces the selection with `s`.
+    /// Lines up every caret on a character start, merges carets that
+    /// overlap, and ends any typing run or selection history.
+    fn settle(e: *Editor) void {
+        const b = e.buf;
+        e.anchor = charStartBuf(b, e.anchor);
+        e.cur = charStartBuf(b, e.cur);
+        for (e.extra.items) |*c| {
+            c.anchor = charStartBuf(b, c.anchor);
+            c.cur = charStartBuf(b, c.cur);
+            c.want = null;
+        }
+        e.want = null;
+        e.typing = false;
+        e.sel_stack.clearRetainingCapacity();
+        e.next_from = null;
+        e.normalize();
+    }
+
+    /// Sorts the other carets and merges any that overlap, into the
+    /// primary when they overlap it.
+    fn normalize(e: *Editor) void {
+        const items = e.extra.items;
+        std.mem.sort(Caret, items, {}, caretLess);
+        var n: usize = 0;
+        for (items) |c| {
+            if (n > 0 and overlaps(items[n - 1], c)) {
+                items[n - 1] = merged(items[n - 1], c);
+            } else {
+                items[n] = c;
+                n += 1;
+            }
+        }
+        e.extra.shrinkRetainingCapacity(n);
+        var p = e.primary();
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var i: usize = 0;
+            while (i < e.extra.items.len) {
+                const c = e.extra.items[i];
+                if (overlaps(p, c)) {
+                    p = merged(p, c);
+                    _ = e.extra.orderedRemove(i);
+                    changed = true;
+                } else i += 1;
+            }
+        }
+        e.anchor = p.anchor;
+        e.cur = p.cur;
+        e.want = p.want;
+    }
+
+    /// Undoes the edits of group `g` that went in before one failed, so
+    /// every caret still points into the text it was placed in.
+    fn rollback(e: *Editor, gpa: Allocator, g: u64) void {
+        while (e.buf.undoGroup() == g) _ = e.authored().undo(gpa) catch break;
+        // Undo itself ran out of memory: keep the carets inside the text.
+        const n = e.buf.len();
+        e.anchor = @min(e.anchor, n);
+        e.cur = @min(e.cur, n);
+        for (e.extra.items) |*c| c.* = .{ .anchor = @min(c.anchor, n), .cur = @min(c.cur, n) };
+        e.settle();
+    }
+
+    fn caretLess(_: void, a: Caret, b: Caret) bool {
+        const x = span(a);
+        const y = span(b);
+        return x[0] < y[0] or (x[0] == y[0] and x[1] < y[1]);
+    }
+
+    fn overlaps(a: Caret, b: Caret) bool {
+        const x = span(a);
+        const y = span(b);
+        return x[0] == y[0] or (x[0] < y[1] and y[0] < x[1]);
+    }
+
+    /// `a` grown to cover `b`, keeping `a`'s direction.
+    fn merged(a: Caret, b: Caret) Caret {
+        const x = span(a);
+        const y = span(b);
+        const lo = @min(x[0], y[0]);
+        const hi = @max(x[1], y[1]);
+        if (lo == x[0] and hi == x[1]) return a;
+        return if (a.cur < a.anchor) .{ .anchor = hi, .cur = lo } else .{ .anchor = lo, .cur = hi };
+    }
+
+    /// Every caret in document order, allocated from `a`.
+    fn gather(e: *const Editor, a: Allocator) !Carets {
+        const list = try a.alloc(Caret, e.extra.items.len + 1);
+        const lo = e.sel()[0];
+        var k: usize = 0;
+        while (k < e.extra.items.len and span(e.extra.items[k])[0] < lo) k += 1;
+        @memcpy(list[0..k], e.extra.items[0..k]);
+        list[k] = e.primary();
+        @memcpy(list[k + 1 ..], e.extra.items[k..]);
+        return .{ .list = list, .primary = k };
+    }
+
+    /// Applies one plan per caret, in document order, as one undo step:
+    /// from the last to the first, so earlier offsets hold. A plan that
+    /// starts inside the one before it is cut to start where that one ends.
+    fn commit(e: *Editor, gpa: Allocator, plans: []Plan, prim: usize) !void {
+        var prev_end: usize = 0;
+        var edits: usize = 0;
+        for (plans) |*p| {
+            if (p.start < prev_end) {
+                p.start = prev_end;
+                p.end = @max(p.end, p.start);
+            }
+            prev_end = @max(prev_end, p.end);
+            if (p.start != p.end or p.new.len > 0) edits += 1;
+        }
+        try e.extra.ensureTotalCapacity(gpa, plans.len);
+        // Room for `rollback` to undo without allocating.
+        try e.buf.redos.ensureUnusedCapacity(gpa, edits);
+        if (edits > 0) {
+            const g = e.buf.beginGroup();
+            defer e.buf.endGroup();
+            errdefer e.rollback(gpa, g);
+            var i = plans.len;
+            while (i > 0) {
+                i -= 1;
+                const p = plans[i];
+                try e.authored().replace(gpa, p.start, p.end, p.new, e.cur, false);
+            }
+        }
+        var shift: isize = 0;
+        e.extra.clearRetainingCapacity();
+        for (plans, 0..) |p, i| {
+            const base: usize = @intCast(@as(isize, @intCast(p.start)) + shift);
+            shift += @as(isize, @intCast(p.new.len)) - @as(isize, @intCast(p.end - p.start));
+            const c: Caret = .{ .anchor = base + p.anchor, .cur = base + p.cur };
+            if (i == prim) {
+                e.anchor = c.anchor;
+                e.cur = c.cur;
+            } else e.extra.appendAssumeCapacity(c);
+        }
+        e.settle();
+    }
+
+    /// Applies changes in document order as one undo step and moves every
+    /// caret with the text around it. `joined` records them as one edit
+    /// over the whole span, else each is its own edit in one group.
+    fn commitMapped(e: *Editor, gpa: Allocator, ch: []const Change, joined: bool) !bool {
+        if (ch.len == 0) return false;
+        const b = e.buf;
+        if (joined or ch.len == 1) {
+            const start = ch[0].start;
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            var done = start;
+            for (ch) |c| {
+                try appendRange(gpa, &out, b, done, c.start);
+                try out.appendSlice(gpa, c.new);
+                done = c.end;
+            }
+            try e.authored().replace(gpa, start, done, out.items, e.cur, false);
+        } else {
+            try b.redos.ensureUnusedCapacity(gpa, ch.len);
+            const g = b.beginGroup();
+            defer b.endGroup();
+            errdefer e.rollback(gpa, g);
+            var i = ch.len;
+            while (i > 0) {
+                i -= 1;
+                try e.authored().replace(gpa, ch[i].start, ch[i].end, ch[i].new, e.cur, false);
+            }
+        }
+        e.anchor = mapPos(ch, e.anchor);
+        e.cur = mapPos(ch, e.cur);
+        for (e.extra.items) |*c| {
+            c.anchor = mapPos(ch, c.anchor);
+            c.cur = mapPos(ch, c.cur);
+        }
+        e.settle();
+        return true;
+    }
+
+    /// Replaces the selection with `s`, at every caret.
     pub fn insert(e: *Editor, gpa: Allocator, s: []const u8) !void {
+        if (e.hasMulti()) return e.insertEach(gpa, s);
+        return e.insertOne(gpa, s);
+    }
+
+    fn insertOne(e: *Editor, gpa: Allocator, s: []const u8) !void {
         const r = e.sel();
         // One typed character, ASCII or not and including emoji built from
         // several code points, joins the typing run; a newline starts the
         // next one.
         const one = oneCluster(s);
-        try e.buf.replace(gpa, r[0], r[1], s, e.cur, e.typing and !e.hasSel() and one and s[0] != '\n');
+        try e.authored().replace(gpa, r[0], r[1], s, e.cur, e.typing and !e.hasSel() and one and s[0] != '\n');
         e.select(r[0] + s.len, r[0] + s.len);
         e.typing = one;
     }
 
+    fn insertEach(e: *Editor, gpa: Allocator, s: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const g = try e.gather(arena.allocator());
+        const plans = try arena.allocator().alloc(Plan, g.list.len);
+        for (g.list, plans) |c, *p| {
+            const r = span(c);
+            p.* = .{ .start = r[0], .end = r[1], .new = s, .anchor = s.len, .cur = s.len };
+        }
+        try e.commit(gpa, plans, g.primary);
+    }
+
     /// Inserts pasted text with its `\n` and `\r\n` breaks turned into the
-    /// file's own line ending.
+    /// file's own line ending. With several carets and one pasted line per
+    /// caret, each caret gets its own line, in document order.
     pub fn paste(e: *Editor, gpa: Allocator, s: []const u8) !void {
+        if (e.hasMulti() and try e.pasteEach(gpa, s)) return;
         var rest = s;
         while (std.mem.indexOfScalar(u8, rest, '\n')) |i| {
             if ((i > 0 and rest[i - 1] == '\r') != (e.eol.len == 2)) break;
@@ -154,17 +613,53 @@ pub const Editor = struct {
         try e.insert(gpa, out.items);
     }
 
+    /// Pastes line `i` of `s` at caret `i`; false when the line count
+    /// doesn't match the carets.
+    fn pasteEach(e: *Editor, gpa: Allocator, s: []const u8) !bool {
+        const body = if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s;
+        if (std.mem.count(u8, body, "\n") + 1 != e.caretCount()) return false;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const g = try e.gather(arena.allocator());
+        const plans = try arena.allocator().alloc(Plan, g.list.len);
+        var it = std.mem.splitScalar(u8, body, '\n');
+        for (g.list, plans) |c, *p| {
+            const raw = it.next().?;
+            const l = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
+            const r = span(c);
+            p.* = .{ .start = r[0], .end = r[1], .new = l, .anchor = l.len, .cur = l.len };
+        }
+        try e.commit(gpa, plans, g.primary);
+        return true;
+    }
+
     /// Newline that keeps the current line's indentation.
     pub fn newline(e: *Editor, gpa: Allocator) !void {
-        const t = e.text();
-        const ls = e.buf.lineStart(e.buf.lineOf(e.cur));
-        var i = ls;
-        while (i < e.cur and (t[i] == ' ' or t[i] == '\t')) i += 1;
-        var s: std.ArrayList(u8) = .empty;
-        defer s.deinit(gpa);
-        try s.appendSlice(gpa, e.eol);
-        try s.appendSlice(gpa, t[ls..i]);
-        try e.insert(gpa, s.items);
+        if (e.hasMulti()) {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const g = try e.gather(a);
+            const plans = try a.alloc(Plan, g.list.len);
+            for (g.list, plans) |c, *p| {
+                const s = try e.newlineText(a, c.cur);
+                const r = span(c);
+                p.* = .{ .start = r[0], .end = r[1], .new = s, .anchor = s.len, .cur = s.len };
+            }
+            return e.commit(gpa, plans, g.primary);
+        }
+        const s = try e.newlineText(gpa, e.cur);
+        defer gpa.free(s);
+        try e.insert(gpa, s);
+    }
+
+    /// The line ending plus the indent of the line `at` sits on, up to `at`.
+    fn newlineText(e: *const Editor, a: Allocator, at: usize) ![]u8 {
+        const b = e.buf;
+        const row = b.lineOf(at);
+        const l = b.line(row);
+        const ws = @min(leadingWs(l), at - b.lineStart(row));
+        return std.mem.concat(a, u8, &.{ e.eol, l[0..ws] });
     }
 
     pub const Unit = enum { char, word, line };
@@ -178,47 +673,94 @@ pub const Editor = struct {
     }
 
     fn delete(e: *Editor, gpa: Allocator, unit: Unit, fwd: bool) !void {
-        var r = e.sel();
-        if (!e.hasSel()) {
-            const row = e.buf.lineOf(e.cur);
-            const edge = if (fwd) e.buf.lineEnd(row) else e.buf.lineStart(row);
-            const step: Motion = if (fwd) .right else .left;
-            const end = switch (unit) {
-                .char => e.target(step),
-                .word => e.target(if (fwd) .word_right else .word_left),
-                .line => if (e.cur != edge) edge else e.target(step),
-            };
-            r = .{ @min(e.cur, end), @max(e.cur, end) };
+        if (e.hasMulti()) {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const g = try e.gather(arena.allocator());
+            const plans = try arena.allocator().alloc(Plan, g.list.len);
+            for (g.list, plans) |c, *p| {
+                const r = e.deleteRange(c, unit, fwd);
+                p.* = .{ .start = r[0], .end = r[1] };
+            }
+            return e.commit(gpa, plans, g.primary);
         }
-        try e.cut(gpa, r, unit == .char);
+        try e.cut(gpa, e.deleteRange(e.primary(), unit, fwd), unit == .char);
+    }
+
+    /// What deleting `unit` at caret `c` removes: its selection, if any.
+    fn deleteRange(e: *const Editor, c: Caret, unit: Unit, fwd: bool) [2]usize {
+        if (c.anchor != c.cur) return span(c);
+        const row = e.buf.lineOf(c.cur);
+        const edge = if (fwd) e.buf.lineEnd(row) else e.buf.lineStart(row);
+        const step: Motion = if (fwd) .right else .left;
+        const end = switch (unit) {
+            .char => e.targetAt(c.cur, step),
+            .word => e.targetAt(c.cur, if (fwd) .word_right else .word_left),
+            .line => if (c.cur != edge) edge else e.targetAt(c.cur, step),
+        };
+        return .{ @min(c.cur, end), @max(c.cur, end) };
     }
 
     /// Deletes a range, publishing the caret only after the edit succeeds.
     fn cut(e: *Editor, gpa: Allocator, r: [2]usize, join: bool) !void {
         if (r[0] == r[1]) return;
-        try e.buf.replace(gpa, r[0], r[1], "", e.cur, join and e.typing);
+        try e.authored().replace(gpa, r[0], r[1], "", e.cur, join and e.typing);
         e.select(r[0], r[0]);
         e.typing = join;
     }
 
     pub fn deleteSelection(e: *Editor, gpa: Allocator) !void {
+        if (e.hasMulti()) {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const g = try e.gather(arena.allocator());
+            const plans = try arena.allocator().alloc(Plan, g.list.len);
+            for (g.list, plans) |c, *p| {
+                const r = span(c);
+                p.* = .{ .start = r[0], .end = r[1] };
+            }
+            return e.commit(gpa, plans, g.primary);
+        }
         try e.cut(gpa, e.sel(), false);
     }
 
     /// Tab: indents the selected lines, or inserts an indent at the caret.
     /// A selection of one whole line indents it, whichever way it was dragged.
     pub fn tab(e: *Editor, gpa: Allocator) !void {
+        if (e.hasMulti()) return e.tabEach(gpa);
         const r = e.sel();
         const first = e.buf.lineOf(r[0]);
         const whole = r[0] != r[1] and r[0] == e.buf.lineStart(first) and r[1] == e.buf.lineEnd(first);
-        if (!whole and first == e.buf.lineOf(r[1])) {
-            if (e.indent[0] == '\t') return e.insert(gpa, "\t");
-            const row = e.buf.lineOf(e.cur);
-            const tw = e.tabWidth();
-            const col = colOf(e.buf.line(row), 0, 0, e.cur - e.buf.lineStart(row), tw);
-            return e.insert(gpa, spaces[0 .. tw - col % tw]);
-        }
+        if (!whole and first == e.buf.lineOf(r[1])) return e.insert(gpa, e.tabText(e.cur));
         try e.eachLine(gpa, .indent);
+    }
+
+    /// What Tab inserts at `at`: a tab, or spaces to the next tab stop.
+    fn tabText(e: *const Editor, at: usize) []const u8 {
+        if (e.indent.len > 0 and e.indent[0] == '\t') return "\t";
+        const row = e.buf.lineOf(at);
+        const tw = e.tabWidth();
+        const col = colOf(e.buf.line(row), 0, 0, at - e.buf.lineStart(row), tw);
+        return spaces[0 .. tw - col % tw];
+    }
+
+    fn tabEach(e: *Editor, gpa: Allocator) !void {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const g = try e.gather(arena.allocator());
+        for (g.list) |c| {
+            const r = span(c);
+            const first = e.buf.lineOf(r[0]);
+            const whole = r[0] != r[1] and r[0] == e.buf.lineStart(first) and r[1] == e.buf.lineEnd(first);
+            if (whole or first != e.buf.lineOf(r[1])) return e.lineOpEach(gpa, .indent);
+        }
+        const plans = try arena.allocator().alloc(Plan, g.list.len);
+        for (g.list, plans) |c, *p| {
+            const r = span(c);
+            const s = e.tabText(c.cur);
+            p.* = .{ .start = r[0], .end = r[1], .new = s, .anchor = s.len, .cur = s.len };
+        }
+        try e.commit(gpa, plans, g.primary);
     }
 
     /// The tab width, never below one column.
@@ -232,11 +774,69 @@ pub const Editor = struct {
     }
 
     pub fn outdent(e: *Editor, gpa: Allocator) !void {
+        if (e.hasMulti()) return e.lineOpEach(gpa, .outdent);
         try e.eachLine(gpa, .outdent);
     }
 
     pub fn toggleComment(e: *Editor, gpa: Allocator, prefix: []const u8) !void {
-        if (prefix.len > 0) try e.eachLine(gpa, .{ .comment = prefix });
+        if (prefix.len == 0) return;
+        if (e.hasMulti()) return e.lineOpEach(gpa, .{ .comment = prefix });
+        try e.eachLine(gpa, .{ .comment = prefix });
+    }
+
+    /// Sets what Tab and Return indent with, and the tab stops.
+    pub fn setIndent(e: *Editor, use_tabs: bool, size: u8) void {
+        const w = @max(1, size);
+        e.tab_width = w;
+        e.indent = if (use_tabs) "\t" else spaces[0..w];
+        e.detected_indent = true;
+    }
+
+    /// Rewrites every line's leading white space as tabs, or as spaces,
+    /// `size` columns per level, as one undo step, and indents with that
+    /// from then on. False when no line changed.
+    pub fn convertIndent(e: *Editor, gpa: Allocator, to_tabs: bool, size: u8) !bool {
+        const w: usize = @max(1, size);
+        const b = e.buf;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var ch: std.ArrayList(Change) = .empty;
+        for (0..b.lines()) |i| {
+            const l = b.line(i);
+            const ws = leadingWs(l);
+            if (ws == 0) continue;
+            const cols = colOf(l, 0, 0, ws, w);
+            const n = if (to_tabs) cols / w + cols % w else cols;
+            const new = try a.alloc(u8, n);
+            if (to_tabs) {
+                @memset(new[0 .. cols / w], '\t');
+                @memset(new[cols / w ..], ' ');
+            } else @memset(new, ' ');
+            if (std.mem.eql(u8, new, l[0..ws])) continue;
+            const ls = b.lineStart(i);
+            try ch.append(a, .{ .start = ls, .end = ls + ws, .new = new });
+        }
+        const changed = try e.commitMapped(gpa, ch.items, true);
+        e.setIndent(to_tabs, @intCast(w));
+        return changed;
+    }
+
+    /// Ends every line with `\r\n`, or with `\n`, as one undo step, and
+    /// uses that ending from then on. False when no line changed.
+    pub fn convertEol(e: *Editor, gpa: Allocator, crlf: bool) !bool {
+        const b = e.buf;
+        var ch: std.ArrayList(Change) = .empty;
+        defer ch.deinit(gpa);
+        for (0..b.lines() -| 1) |i| {
+            const le = b.lineEnd(i);
+            const has_cr = b.lineStart(i + 1) - le == 2;
+            if (crlf and !has_cr) try ch.append(gpa, .{ .start = le, .end = le + 1, .new = "\r\n" });
+            if (!crlf and has_cr) try ch.append(gpa, .{ .start = le, .end = le + 1, .new = "" });
+        }
+        const changed = try e.commitMapped(gpa, ch.items, true);
+        e.eol = if (crlf) "\r\n" else "\n";
+        return changed;
     }
 
     /// Lays out the selection, or the whole file, as indented JSON in one
@@ -312,7 +912,7 @@ pub const Editor = struct {
             }
         }
         if (std.mem.eql(u8, out.items, t[a..z])) return .{ .ok = .{ a, z } };
-        try e.buf.replace(gpa, a, z, out.items, e.cur, false);
+        try e.authored().replace(gpa, a, z, out.items, e.cur, false);
         const caret = at orelse cur - z + a + out.items.len;
         if (e.hasSel()) e.select(a, a + out.items.len) else e.select(caret, caret);
         return .{ .ok = .{ a, a + out.items.len } };
@@ -329,25 +929,41 @@ pub const Editor = struct {
     /// The first and last rows the selection touches, leaving out a last row
     /// the selection only reaches the start of.
     fn selRows(e: *const Editor) [2]usize {
-        const b = &e.buf;
-        const r = e.sel();
+        return e.rowsOf(e.primary());
+    }
+
+    fn rowsOf(e: *const Editor, c: Caret) [2]usize {
+        const b = e.buf;
+        const r = span(c);
         const first = b.lineOf(r[0]);
         var last = b.lineOf(r[1]);
         if (last > first and r[1] == b.lineStart(last)) last -= 1;
         return .{ first, last };
     }
 
+    /// Every row some caret's selection touches, ascending, from `a`.
+    fn caretRows(e: *const Editor, a: Allocator) ![]usize {
+        var rows: std.ArrayList(usize) = .empty;
+        const g = try e.gather(a);
+        for (g.list) |c| {
+            const r = e.rowsOf(c);
+            var i = r[0];
+            if (rows.items.len > 0) i = @max(i, rows.items[rows.items.len - 1] + 1);
+            while (i <= r[1]) : (i += 1) try rows.append(a, i);
+        }
+        return rows.items;
+    }
+
     /// Rewrites every line the selection touches as one undo step, and
     /// selects the rewritten lines. With only a caret, the caret stays on the
     /// same character instead.
     fn eachLine(e: *Editor, gpa: Allocator, op: LineOp) !void {
-        const b = &e.buf;
+        const b = e.buf;
         const rows = e.selRows();
         const first = rows[0];
         const last = rows[1];
         const start = b.lineStart(first);
         const end = b.lineEnd(last);
-        const t = e.text();
 
         // Comments go in at the shallowest indent; the toggle removes them only
         // when every non-blank line has one.
@@ -370,7 +986,7 @@ pub const Editor = struct {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         for (first..last + 1) |i| {
-            if (i > first) try out.appendSlice(gpa, t[b.lineEnd(i - 1)..b.lineStart(i)]);
+            if (i > first) try appendRange(gpa, &out, b, b.lineEnd(i - 1), b.lineStart(i));
             const l = b.line(i);
             const ws = leadingWs(l);
             switch (op) {
@@ -381,7 +997,7 @@ pub const Editor = struct {
                     try out.appendSlice(gpa, l);
                 },
                 .outdent => {
-                    if (del < l.len and l[0] == '\t') del = 1 else while (del < l.len and del < e.tabWidth() and l[del] == ' ') del += 1;
+                    del = outdentBytes(l, e.tabWidth());
                     try out.appendSlice(gpa, l[del..]);
                 },
                 .comment => |p| if (ws == l.len) {
@@ -407,38 +1023,113 @@ pub const Editor = struct {
                 add = 0;
             }
         }
-        if (std.mem.eql(u8, out.items, t[start..end])) return;
+        if (out.items.len == end - start and b.eqlRange(start, out.items)) return;
         const had_sel = e.hasSel();
         const col = e.cur - start;
-        try b.replace(gpa, start, end, out.items, e.cur, false);
+        try e.authored().replace(gpa, start, end, out.items, e.cur, false);
         if (had_sel) return e.select(start, start + out.items.len);
         const c = start + if (col < at) col else if (col < at + del) at + add else col - del + add;
         e.select(c, c);
     }
 
+    /// The line operation over every row any caret touches, each line its
+    /// own edit in one undo group, every caret moving with its text.
+    fn lineOpEach(e: *Editor, gpa: Allocator, op: LineOp) !void {
+        const b = e.buf;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rows = try e.caretRows(a);
+        var min_ws: usize = std.math.maxInt(usize);
+        var all = true;
+        for (rows) |i| {
+            const l = b.line(i);
+            const ws = leadingWs(l);
+            if (ws == l.len) continue;
+            min_ws = @min(min_ws, ws);
+            if (op == .comment and !std.mem.startsWith(u8, l[ws..], op.comment)) all = false;
+        }
+        if (min_ws == std.math.maxInt(usize)) min_ws = 0;
+        var ch: std.ArrayList(Change) = .empty;
+        for (rows) |i| {
+            const ls = b.lineStart(i);
+            const l = b.line(i);
+            const ws = leadingWs(l);
+            switch (op) {
+                .indent => if (l.len > 0) try ch.append(a, .{ .start = ls, .end = ls, .new = e.indentUnit() }),
+                .outdent => {
+                    const del = outdentBytes(l, e.tabWidth());
+                    if (del > 0) try ch.append(a, .{ .start = ls, .end = ls + del, .new = "" });
+                },
+                .comment => |p| if (ws == l.len) {
+                    continue;
+                } else if (all) {
+                    var del = p.len;
+                    if (ws + del < l.len and l[ws + del] == ' ') del += 1;
+                    try ch.append(a, .{ .start = ls + ws, .end = ls + ws + del, .new = "" });
+                } else {
+                    const add = try std.mem.concat(a, u8, &.{ p, " " });
+                    try ch.append(a, .{ .start = ls + min_ws, .end = ls + min_ws, .new = add });
+                },
+            }
+        }
+        _ = try e.commitMapped(gpa, ch.items, false);
+    }
+
     pub fn undo(e: *Editor, gpa: Allocator) !?[2]usize {
-        const step = try e.buf.undo(gpa) orelse return null;
-        e.select(step.before, step.before);
-        return .{ step.pos, step.pos + step.old.len };
+        const step = try e.authored().undo(gpa) orelse return null;
+        var lo = step.pos;
+        var hi = step.pos + step.old.len;
+        var before = step.before;
+        if (step.group != 0) {
+            while (e.buf.undoGroup() == step.group) {
+                const s = (try e.authored().undo(gpa)) orelse break;
+                lo = @min(lo, s.pos);
+                hi = @max(hi, s.pos + s.old.len);
+                before = s.before;
+            }
+        }
+        e.select(@min(before, e.buf.len()), @min(before, e.buf.len()));
+        return .{ lo, hi };
     }
 
     pub fn redo(e: *Editor, gpa: Allocator) !?[2]usize {
-        const step = try e.buf.redo(gpa) orelse return null;
-        const p = step.pos + step.new.len;
+        const step = try e.authored().redo(gpa) orelse return null;
+        var lo = step.pos;
+        var hi = step.pos + step.new.len;
+        var p = hi;
+        if (step.group != 0) {
+            while (e.buf.redoGroup() == step.group) {
+                const s = (try e.authored().redo(gpa)) orelse break;
+                if (s.pos < hi) hi = @intCast(@as(isize, @intCast(hi)) + @as(isize, @intCast(s.new.len)) - @as(isize, @intCast(s.old.len)));
+                lo = @min(lo, s.pos);
+                hi = @max(hi, s.pos + s.new.len);
+                p = s.pos + s.new.len;
+            }
+        }
         e.select(p, p);
-        return .{ step.pos, step.pos + step.new.len };
+        return .{ lo, hi };
     }
 
     pub fn wordAt(e: *const Editor, pos: usize) ?[2]usize {
-        const t = e.text();
+        const b = e.buf;
+        const n = b.len();
         var a = pos;
         var z = pos;
-        const k = if (pos < t.len) class(t[pos]) else if (pos > 0) class(t[pos - 1]) else return null;
+        const k = if (pos < n) class(b.byteAt(pos)) else if (pos > 0) class(b.byteAt(pos - 1)) else return null;
         // A line break (`\n`, or the `\r` of CRLF) is never part of a word.
         if (k == 2) return .{ pos, pos };
-        while (a > 0 and class(t[a - 1]) == k) a -= 1;
-        while (z < t.len and class(t[z]) == k) z += 1;
+        while (a > 0 and class(b.byteAt(a - 1)) == k) a -= 1;
+        while (z < n and class(b.byteAt(z)) == k) z += 1;
         return .{ a, z };
+    }
+
+    /// The word of letters, digits and underscores at or just before
+    /// `pos`; null when there is none.
+    fn wordNear(e: *const Editor, pos: usize) ?[2]usize {
+        const b = e.buf;
+        const at = if (pos < b.len() and class(b.byteAt(pos)) == 0) pos else if (pos > 0 and class(b.byteAt(pos - 1)) == 0) pos - 1 else return null;
+        return e.wordAt(at);
     }
 
     pub fn lineAt(e: *const Editor, pos: usize) [2]usize {
@@ -447,13 +1138,28 @@ pub const Editor = struct {
     }
 
     pub fn selectAll(e: *Editor) void {
-        e.select(0, e.text().len);
+        e.select(0, e.buf.len());
     }
 
     /// Selects the next match of `q` at or after `from`, or before `from` when
-    /// `back`, wrapping around. False when there is none.
+    /// `back`, wrapping around. False when there is none or the pattern
+    /// doesn't compile.
     pub fn find(e: *Editor, q: []const u8, from: usize, back: bool, opts: SearchOpts) bool {
-        const p = searchWith(e.text(), q, from, back, opts) orelse return false;
+        return e.findInRange(std.heap.c_allocator, q, from, back, opts, null) catch false;
+    }
+
+    /// `find` inside `range` when given, with regular expressions when
+    /// `opts.regex`. Fails with `error.InvalidPattern` for a bad pattern.
+    pub fn findInRange(e: *Editor, gpa: Allocator, q: []const u8, from: usize, back: bool, opts: SearchOpts, range: ?[2]usize) !bool {
+        const t = e.text();
+        const r = range orelse [2]usize{ 0, t.len };
+        if (q.len == 0) return false;
+        if (opts.regex) {
+            const m = try regex.search(gpa, t, q, from, back, r[0], r[1], !opts.sensitive(q), opts.whole_word) orelse return false;
+            e.select(m.start, m.end);
+            return true;
+        }
+        const p = searchRange(t, q, from, back, opts, r[0], r[1]) orelse return false;
         e.select(p, p + q.len);
         return true;
     }
@@ -463,19 +1169,36 @@ pub const Editor = struct {
     /// the caret goes first; the one before it is the fallback. Null when
     /// neither has a partner.
     pub fn matchingBracket(e: *const Editor) ?[2]usize {
-        const t = e.text();
-        if (matchingBracketAt(t, e.cur)) |m| return .{ e.cur, m };
-        if (e.cur > 0) if (matchingBracketAt(t, e.cur - 1)) |m| return .{ e.cur - 1, m };
+        const b = e.buf;
+        if (matchingBracketAtBuf(b, e.cur)) |m| return .{ e.cur, m };
+        if (e.cur > 0) if (matchingBracketAtBuf(b, e.cur - 1)) |m| return .{ e.cur - 1, m };
         return null;
+    }
+
+    /// Moves the caret to the partner of the bracket next to it. False
+    /// when there is none.
+    pub fn jumpMatchingBracket(e: *Editor) bool {
+        const m = e.matchingBracket() orelse return false;
+        e.select(m[1], m[1]);
+        return true;
     }
 
     /// Typing with auto-closing pairs: an opener adds its closer (or wraps
     /// the selection), and a closer steps over the same closer after the caret.
     pub fn typePaired(e: *Editor, gpa: Allocator, s: []const u8) !void {
         if (s.len != 1) return e.insert(gpa, s);
-        const t = e.text();
+        if (e.hasMulti()) {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const g = try e.gather(a);
+            const plans = try a.alloc(Plan, g.list.len);
+            for (g.list, plans) |c, *p| p.* = try e.pairedPlan(a, c, s[0]);
+            return e.commit(gpa, plans, g.primary);
+        }
+        const b = e.buf;
         const c = s[0];
-        const next: u8 = if (e.cur < t.len) t[e.cur] else '\n';
+        const next: u8 = if (e.cur < b.len()) b.byteAt(e.cur) else '\n';
         const close = closerOf(c);
         const quote = c == '"' or c == '\'' or c == '`';
         if (!e.hasSel() and (quote or close == null) and isCloser(c) and next == c) {
@@ -484,53 +1207,144 @@ pub const Editor = struct {
         const pair = close orelse return e.insert(gpa, s);
         if (e.hasSel()) {
             const r = e.sel();
-            const inner = try std.mem.concat(gpa, u8, &.{ s, t[r[0]..r[1]], &.{pair} });
+            const inner = try gpa.alloc(u8, r[1] - r[0] + 2);
             defer gpa.free(inner);
-            try e.buf.replace(gpa, r[0], r[1], inner, e.cur, false);
+            inner[0] = c;
+            b.copyRange(r[0], r[1], inner[1 .. inner.len - 1]);
+            inner[inner.len - 1] = pair;
+            try e.authored().replace(gpa, r[0], r[1], inner, e.cur, false);
             e.select(r[0] + 1, r[0] + inner.len - 1);
             return;
         }
-        const prev: u8 = if (e.cur > 0) t[e.cur - 1] else ' ';
-        const open_after = next == ' ' or next == '\t' or next == '\n' or next == '\r' or isCloser(next) or next == ',' or next == ';';
+        const prev: u8 = if (e.cur > 0) b.byteAt(e.cur - 1) else ' ';
         // A quote after a letter is an apostrophe (it's, don't).
-        if (!open_after or (quote and (class(prev) == 0 or prev == c))) return e.insert(gpa, s);
+        if (!opensPair(next) or (quote and (class(prev) == 0 or prev == c))) return e.insert(gpa, s);
         try e.insert(gpa, &.{ c, pair });
         e.select(e.cur - 1, e.cur - 1);
     }
 
+    /// `typePaired` of `c` at one of several carets.
+    fn pairedPlan(e: *const Editor, a: Allocator, k: Caret, c: u8) !Plan {
+        const b = e.buf;
+        const r = span(k);
+        const next: u8 = if (k.cur < b.len()) b.byteAt(k.cur) else '\n';
+        const close = closerOf(c);
+        const quote = c == '"' or c == '\'' or c == '`';
+        const typed = try a.dupe(u8, &.{c});
+        const plain: Plan = .{ .start = r[0], .end = r[1], .new = typed, .anchor = 1, .cur = 1 };
+        if (r[0] == r[1] and (quote or close == null) and isCloser(c) and next == c) {
+            return .{ .start = k.cur, .end = k.cur, .anchor = 1, .cur = 1 };
+        }
+        const pair = close orelse return plain;
+        if (r[0] != r[1]) {
+            const inner = try a.alloc(u8, r[1] - r[0] + 2);
+            inner[0] = c;
+            b.copyRange(r[0], r[1], inner[1 .. inner.len - 1]);
+            inner[inner.len - 1] = pair;
+            return .{ .start = r[0], .end = r[1], .new = inner, .anchor = 1, .cur = inner.len - 1 };
+        }
+        const prev: u8 = if (k.cur > 0) b.byteAt(k.cur - 1) else ' ';
+        if (!opensPair(next) or (quote and (class(prev) == 0 or prev == c))) return plain;
+        return .{ .start = k.cur, .end = k.cur, .new = try a.dupe(u8, &.{ c, pair }), .anchor = 1, .cur = 1 };
+    }
+
     /// Backspace between an empty pair deletes both halves. False when the
-    /// caret isn't between one.
+    /// caret isn't between one; with several carets, every one must be.
     pub fn deletePair(e: *Editor, gpa: Allocator) !bool {
-        const t = e.text();
-        if (e.hasSel() or e.cur == 0 or e.cur >= t.len) return false;
-        if (closerOf(t[e.cur - 1]) != t[e.cur]) return false;
+        if (e.hasMulti()) {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const g = try e.gather(arena.allocator());
+            for (g.list) |c| if (!e.inPair(c)) return false;
+            const plans = try arena.allocator().alloc(Plan, g.list.len);
+            for (g.list, plans) |c, *p| p.* = .{ .start = c.cur - 1, .end = c.cur + 1 };
+            try e.commit(gpa, plans, g.primary);
+            return true;
+        }
+        if (!e.inPair(e.primary())) return false;
         try e.cut(gpa, .{ e.cur - 1, e.cur + 1 }, false);
         return true;
     }
 
-    /// Replaces the selection with `with` when it's a match of `q`.
+    fn inPair(e: *const Editor, c: Caret) bool {
+        const b = e.buf;
+        if (c.anchor != c.cur or c.cur == 0 or c.cur >= b.len()) return false;
+        return closerOf(b.byteAt(c.cur - 1)) == b.byteAt(c.cur);
+    }
+
+    /// Replaces the selection with `with` when it's a match of `q`. False
+    /// for a regular expression that doesn't compile.
     pub fn replaceOne(e: *Editor, gpa: Allocator, q: []const u8, with: []const u8, opts: SearchOpts) !bool {
+        return e.replaceOneWith(gpa, q, with, opts) catch |err| switch (err) {
+            error.InvalidPattern => false,
+            else => |x| return x,
+        };
+    }
+
+    /// `replaceOne`, where with `opts.regex` the selection must be a match
+    /// of the pattern and `$1`, `$2` in `with` take its groups.
+    pub fn replaceOneWith(e: *Editor, gpa: Allocator, q: []const u8, with: []const u8, opts: SearchOpts) !bool {
         const s = e.sel();
-        if (q.len == 0 or s[1] - s[0] != q.len or !matches(e.text(), s[0], q, opts.sensitive(q), opts.whole_word)) return false;
-        try e.insert(gpa, with);
+        if (q.len == 0) return false;
+        if (opts.regex) {
+            const t = e.text();
+            const ci = !opts.sensitive(q);
+            const m = try regex.findNext(gpa, t, q, s[0], s[1], ci, opts.whole_word) orelse return false;
+            if (m.start != s[0] or m.end != s[1]) return false;
+            const repl = try regex.expandReplacement(gpa, t, q, m, with, ci);
+            defer gpa.free(repl);
+            try e.insertOne(gpa, repl);
+            return true;
+        }
+        if (s[1] - s[0] != q.len or !matches(e.text(), s[0], q, opts.sensitive(q), opts.whole_word)) return false;
+        try e.insertOne(gpa, with);
         return true;
     }
 
-    /// Replaces every match of `q` as one undo step. Returns how many.
+    /// Replaces every match of `q` as one undo step. Returns how many; 0
+    /// for a regular expression that doesn't compile.
     pub fn replaceAll(e: *Editor, gpa: Allocator, q: []const u8, with: []const u8, spots: [][2]usize, opts: SearchOpts) !usize {
+        return e.replaceAllInRange(gpa, q, with, spots, opts, null) catch |err| switch (err) {
+            error.InvalidPattern => 0,
+            else => |x| return x,
+        };
+    }
+
+    /// Replaces every match of `q` inside `range`, or the whole text, as
+    /// one undo step, with `$1`, `$2` filled in when `opts.regex`. `spots`
+    /// gets the first replacements' byte ranges in the new text. With a
+    /// range, the selection covers the range afterwards; else the caret
+    /// goes to the first replacement.
+    pub fn replaceAllInRange(e: *Editor, gpa: Allocator, q: []const u8, with: []const u8, spots: [][2]usize, opts: SearchOpts, range: ?[2]usize) !usize {
         const t = e.text();
-        if (q.len == 0 or q.len > t.len) return 0;
+        const r = range orelse [2]usize{ 0, t.len };
+        if (q.len == 0 or r[1] > t.len or r[0] > r[1]) return 0;
+        if (opts.regex) {
+            const res = try regex.replaceAll(gpa, t, q, with, r[0], r[1], spots, !opts.sensitive(q), opts.whole_word);
+            const out = res.out orelse return 0;
+            defer gpa.free(out);
+            // Swap in only the part that differs, so undo keeps it small.
+            const old = t[r[0]..r[1]];
+            const head = std.mem.indexOfDiff(u8, old, out) orelse return res.count;
+            var tail: usize = 0;
+            while (tail < old.len - head and tail < out.len - head and old[old.len - 1 - tail] == out[out.len - 1 - tail]) tail += 1;
+            const start = r[0] + head;
+            try e.authored().replace(gpa, start, r[1] - tail, out[head .. out.len - tail], e.cur, false);
+            if (range != null) e.select(r[0], r[0] + out.len) else e.select(start, start);
+            return res.count;
+        }
+        if (q.len > r[1] - r[0]) return 0;
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         var n: usize = 0;
         var first: ?usize = null;
         var done: usize = 0;
-        var i: usize = 0;
-        const end = t.len - q.len + 1;
-        const sensitive = opts.sensitive(q);
+        var i: usize = r[0];
+        const end = r[1] - q.len + 1;
+        const rule = ruleOf(opts.sensitive(q), q);
         while (i < end) {
-            const p = candidate(t, i, end, q, sensitive) orelse break;
-            if (!matches(t, p, q, sensitive, opts.whole_word)) {
+            const p = candidate(t, i, end, q, rule) orelse break;
+            if (!matchAt(t, p, q, rule, opts.whole_word)) {
                 i = p + 1;
                 continue;
             }
@@ -549,24 +1363,27 @@ pub const Editor = struct {
             done = i;
         }
         const start = first orelse return 0;
-        try e.buf.replace(gpa, start, done, out.items, e.cur, false);
-        e.select(start, start);
+        const grown = out.items.len;
+        const shrunk = done - start;
+        try e.authored().replace(gpa, start, done, out.items, e.cur, false);
+        if (range != null) e.select(r[0], r[1] - shrunk + grown) else e.select(start, start);
         return n;
     }
 
     /// Copies the selected lines, or the caret's line, below themselves as
     /// one undo step, and moves the caret or selection onto the copy.
     pub fn duplicateLine(e: *Editor, gpa: Allocator) !void {
-        const b = &e.buf;
+        const b = e.buf;
         const rows = e.selRows();
-        const t = e.text();
+        const start = b.lineStart(rows[0]);
         const end = b.lineEnd(rows[1]);
-        const block = t[b.lineStart(rows[0])..end];
-        const add = try std.mem.concat(gpa, u8, &.{ e.eol, block });
+        const add = try gpa.alloc(u8, e.eol.len + end - start);
         defer gpa.free(add);
+        @memcpy(add[0..e.eol.len], e.eol);
+        b.copyRange(start, end, add[e.eol.len..]);
         const anchor = e.anchor;
         const cur = e.cur;
-        try b.replace(gpa, end, end, add, cur, false);
+        try e.authored().replace(gpa, end, end, add, cur, false);
         e.select(anchor + add.len, cur + add.len);
     }
 
@@ -590,28 +1407,30 @@ pub const Editor = struct {
     /// `a` with the block of rows `m..z` below it (up), keeping the line
     /// break between the two parts where it was.
     fn swapLines(e: *Editor, gpa: Allocator, a: usize, m: usize, z: usize, down: bool) !void {
-        const b = &e.buf;
-        const t = e.text();
+        const b = e.buf;
         // Up: the lone line is `a`, the block `m..z`. Down: the block is
         // `a..m`, the lone line `z`.
         const top_end = if (down) b.lineEnd(m) else b.lineEnd(a);
         const bot_start = if (down) b.lineStart(z) else b.lineStart(m);
         const start = b.lineStart(a);
         const end = b.lineEnd(z);
-        const top = t[start..top_end];
-        const brk = t[top_end..bot_start];
-        const bot = t[bot_start..end];
-        const out = try std.mem.concat(gpa, u8, &.{ bot, brk, top });
+        const top_len = top_end - start;
+        const brk_len = bot_start - top_end;
+        const bot_len = end - bot_start;
+        const out = try gpa.alloc(u8, end - start);
         defer gpa.free(out);
+        b.copyRange(bot_start, end, out[0..bot_len]);
+        b.copyRange(top_end, bot_start, out[bot_len..][0..brk_len]);
+        b.copyRange(start, top_end, out[bot_len + brk_len ..]);
         const anchor = e.anchor;
         const cur = e.cur;
         // The selection's lines move by the other part and the break. A
         // selection end at the start of the row after the block goes to the
         // start of the row after the block's new place.
-        const by = brk.len + if (down) bot.len else top.len;
+        const by = brk_len + if (down) bot_len else top_len;
         const hi = if (down) top_end else end;
-        const past = if (down) b.lineStop(z) else start + bot.len + brk.len;
-        try b.replace(gpa, start, end, out, cur, false);
+        const past = if (down) b.lineStop(z) else start + bot_len + brk_len;
+        try e.authored().replace(gpa, start, end, out, cur, false);
         e.select(mapSwap(anchor, hi, by, down, past), mapSwap(cur, hi, by, down, past));
     }
 
@@ -620,12 +1439,11 @@ pub const Editor = struct {
     /// one space, or nothing next to a blank line or trailing space. The
     /// caret goes to the first join; a selection covers the joined line.
     pub fn joinLines(e: *Editor, gpa: Allocator) !void {
-        const b = &e.buf;
+        const b = e.buf;
         const rows = e.selRows();
         const first = rows[0];
         const last = if (rows[1] > first) rows[1] else first + 1;
         if (last >= b.lines()) return;
-        const t = e.text();
         const start = b.lineEnd(first);
         const end = b.lineEnd(last);
         var out: std.ArrayList(u8) = .empty;
@@ -640,10 +1458,10 @@ pub const Editor = struct {
             try out.appendSlice(gpa, rest);
             bare = rest[rest.len - 1] == ' ' or rest[rest.len - 1] == '\t';
         }
-        if (std.mem.eql(u8, out.items, t[start..end])) return;
+        if (out.items.len == end - start and b.eqlRange(start, out.items)) return;
         const had_sel = e.hasSel();
         const sel_start = e.sel()[0];
-        try b.replace(gpa, start, end, out.items, e.cur, false);
+        try e.authored().replace(gpa, start, end, out.items, e.cur, false);
         if (had_sel) return e.select(sel_start, start + out.items.len);
         e.select(start, start);
     }
@@ -652,7 +1470,7 @@ pub const Editor = struct {
     /// break as one undo step. The caret keeps its byte column on the line
     /// that takes their place.
     pub fn deleteLine(e: *Editor, gpa: Allocator) !void {
-        const b = &e.buf;
+        const b = e.buf;
         const rows = e.selRows();
         var start = b.lineStart(rows[0]);
         const end = b.lineStop(rows[1]);
@@ -660,52 +1478,36 @@ pub const Editor = struct {
         if (rows[1] + 1 == b.lines() and rows[0] > 0) start = b.lineEnd(rows[0] - 1);
         if (start == end) return;
         const col = e.cur - b.lineStart(b.lineOf(e.cur));
-        try b.replace(gpa, start, end, "", e.cur, false);
-        const row = b.lineOf(@min(start, e.text().len));
+        try e.authored().replace(gpa, start, end, "", e.cur, false);
+        const row = b.lineOf(@min(start, b.len()));
         const ls = b.lineStart(row);
-        const c = charStart(e.text(), @min(ls + col, b.lineEnd(row)));
+        const c = charStartBuf(b, @min(ls + col, b.lineEnd(row)));
         e.select(c, c);
     }
 
     /// Removes spaces and tabs at the ends of lines as one undo step, leaving
-    /// the caret and selection on the same characters.
+    /// every caret and selection on the same characters.
     pub fn trimTrailingWhitespace(e: *Editor, gpa: Allocator) !void {
-        const b = &e.buf;
-        const t = e.text();
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(gpa);
-        // The rewritten span runs from the first trimmed run to the last.
-        var from: ?usize = null;
-        var done: usize = 0;
-        // Bytes removed before the anchor and the caret.
-        var anchor_cut: usize = 0;
-        var cur_cut: usize = 0;
+        const b = e.buf;
+        var ch: std.ArrayList(Change) = .empty;
+        defer ch.deinit(gpa);
         for (0..b.lines()) |i| {
             const le = b.lineEnd(i);
             var ws = le;
-            while (ws > b.lineStart(i) and (t[ws - 1] == ' ' or t[ws - 1] == '\t')) ws -= 1;
-            if (ws == le) continue;
-            if (from == null) {
-                from = ws;
-                done = ws;
-            }
-            try out.appendSlice(gpa, t[done..ws]);
-            done = le;
-            if (e.anchor > ws) anchor_cut += @min(e.anchor, le) - ws;
-            if (e.cur > ws) cur_cut += @min(e.cur, le) - ws;
+            while (ws > b.lineStart(i) and (b.byteAt(ws - 1) == ' ' or b.byteAt(ws - 1) == '\t')) ws -= 1;
+            if (ws < le) try ch.append(gpa, .{ .start = ws, .end = le, .new = "" });
         }
-        const a = from orelse return;
-        try b.replace(gpa, a, done, out.items, e.cur, false);
-        e.select(e.anchor - anchor_cut, e.cur - cur_cut);
+        _ = try e.commitMapped(gpa, ch.items, true);
     }
 
     /// Adds the file's line ending after the last line when the text doesn't
     /// end with one. Empty text stays empty.
     pub fn ensureFinalNewline(e: *Editor, gpa: Allocator) !void {
-        const t = e.text();
-        if (t.len == 0 or t[t.len - 1] == '\n') return;
-        try e.buf.replace(gpa, t.len, t.len, e.eol, e.cur, false);
-        e.select(e.anchor, e.cur);
+        const b = e.buf;
+        const n = b.len();
+        if (n == 0 or b.byteAt(n - 1) == '\n') return;
+        try e.authored().replace(gpa, n, n, e.eol, e.cur, false);
+        e.place(e.anchor, e.cur);
     }
 
     /// Swaps in a file's new text from disk as one undoable edit of just the
@@ -729,41 +1531,823 @@ pub const Editor = struct {
         }.at;
         const anchor = charStart(bytes, fix(e.anchor, a, z, old_len, bytes.len));
         const cur = charStart(bytes, fix(e.cur, a, z, old_len, bytes.len));
-        try e.buf.replace(gpa, a, old_len - z, bytes[a .. bytes.len - z], e.cur, false);
+        try e.authored().replace(gpa, a, old_len - z, bytes[a .. bytes.len - z], e.cur, false);
         e.buf.markSaved();
         e.detectStyle();
         e.select(anchor, cur);
     }
+
+    /// Adds a caret with its own selection, merged with any it overlaps.
+    pub fn addCaret(e: *Editor, gpa: Allocator, anchor: usize, cur: usize) !void {
+        const b = e.buf;
+        const n = b.len();
+        try e.extra.append(gpa, .{ .anchor = charStartBuf(b, @min(anchor, n)), .cur = charStartBuf(b, @min(cur, n)) });
+        e.typing = false;
+        e.sel_stack.clearRetainingCapacity();
+        e.next_from = null;
+        e.normalize();
+    }
+
+    /// Whether some caret selects exactly `lo..hi`.
+    fn selects(e: *const Editor, lo: usize, hi: usize) bool {
+        const s = e.sel();
+        if (s[0] == lo and s[1] == hi) return true;
+        for (e.extra.items) |c| {
+            const r = span(c);
+            if (r[0] == lo and r[1] == hi) return true;
+        }
+        return false;
+    }
+
+    /// With nothing selected, selects the word at every caret. Else adds a
+    /// caret on the next match of the primary selection after the last one
+    /// added, wrapping around. False when there is no word, or every match
+    /// already has a caret.
+    pub fn addNextOccurrence(e: *Editor, gpa: Allocator) !bool {
+        if (!e.hasSel()) {
+            var changed = false;
+            if (e.wordNear(e.cur)) |w| {
+                e.anchor = w[0];
+                e.cur = w[1];
+                changed = true;
+            }
+            for (e.extra.items) |*c| if (c.anchor == c.cur) if (e.wordNear(c.cur)) |w| {
+                c.* = .{ .anchor = w[0], .cur = w[1] };
+                changed = true;
+            };
+            e.typing = false;
+            e.sel_stack.clearRetainingCapacity();
+            e.normalize();
+            return changed;
+        }
+        const s = e.sel();
+        const t = e.text();
+        const q = t[s[0]..s[1]];
+        const opts: SearchOpts = .{ .case_mode = .sensitive };
+        var from = e.next_from orelse s[1];
+        var first: ?usize = null;
+        while (searchWith(t, q, from, false, opts)) |p| {
+            if (first == p) return false;
+            if (first == null) first = p;
+            if (!e.selects(p, p + q.len)) {
+                try e.addCaret(gpa, p, p + q.len);
+                e.next_from = p + q.len;
+                return true;
+            }
+            from = p + 1;
+        }
+        return false;
+    }
+
+    /// Selects every match of the selection, or of the word at the caret,
+    /// up to `max_carets`, and returns how many carets there are.
+    pub fn selectAllOccurrences(e: *Editor, gpa: Allocator) !usize {
+        if (!e.hasSel()) {
+            const w = e.wordNear(e.cur) orelse return e.caretCount();
+            e.select(w[0], w[1]);
+        }
+        const s = e.sel();
+        const t = e.text();
+        const q = t[s[0]..s[1]];
+        const opts: SearchOpts = .{ .case_mode = .sensitive };
+        e.extra.clearRetainingCapacity();
+        var i: usize = 0;
+        while (e.caretCount() < max_carets) {
+            const p = nextMatch(t, q, i, t.len, opts) orelse break;
+            if (p != s[0]) try e.extra.append(gpa, .{ .anchor = p, .cur = p + q.len });
+            i = p + q.len;
+        }
+        e.typing = false;
+        e.sel_stack.clearRetainingCapacity();
+        e.next_from = null;
+        e.normalize();
+        return e.caretCount();
+    }
+
+    /// Adds a caret one line below the lowest caret (or above the highest),
+    /// at its display column. False at the first or last line.
+    pub fn addCaretLine(e: *Editor, gpa: Allocator, down: bool) !bool {
+        const b = e.buf;
+        var c = e.primary();
+        for (e.extra.items) |x| {
+            if ((down and x.cur > c.cur) or (!down and x.cur < c.cur)) c = x;
+        }
+        const row = b.lineOf(c.cur);
+        if ((down and row + 1 >= b.lines()) or (!down and row == 0)) return false;
+        const to = if (down) row + 1 else row - 1;
+        const tw = e.tabWidth();
+        const col = c.want orelse colOf(b.line(row), 0, 0, c.cur - b.lineStart(row), tw);
+        const p = b.lineStart(to) + byteAtCol(b.line(to), @floatFromInt(col), tw);
+        try e.extra.append(gpa, .{ .anchor = p, .cur = p, .want = col });
+        e.typing = false;
+        e.sel_stack.clearRetainingCapacity();
+        e.next_from = null;
+        const keep = e.want;
+        e.normalize();
+        e.want = keep;
+        return true;
+    }
+
+    /// A caret on every line from `start_line` to `end_line`, selecting
+    /// display columns `start_col` to `end_col`, or as much of them as the
+    /// line has. The caret on `end_line` is the primary one.
+    pub fn setColumnSelection(e: *Editor, gpa: Allocator, start_line: usize, start_col: usize, end_line: usize, end_col: usize) !void {
+        const b = e.buf;
+        const last = b.lines() - 1;
+        const top = @min(@min(start_line, end_line), last);
+        const bot = @min(@max(start_line, end_line), last);
+        const main = @min(end_line, last);
+        try e.extra.ensureTotalCapacity(gpa, bot - top);
+        e.extra.clearRetainingCapacity();
+        const tw = e.tabWidth();
+        for (top..bot + 1) |r| {
+            const ls = b.lineStart(r);
+            const l = b.line(r);
+            const c: Caret = .{
+                .anchor = ls + byteAtCol(l, @floatFromInt(start_col), tw),
+                .cur = ls + byteAtCol(l, @floatFromInt(end_col), tw),
+                .want = end_col,
+            };
+            if (r == main) {
+                e.anchor = c.anchor;
+                e.cur = c.cur;
+            } else e.extra.appendAssumeCapacity(c);
+        }
+        e.typing = false;
+        e.sel_stack.clearRetainingCapacity();
+        e.next_from = null;
+        e.normalize();
+        e.want = end_col;
+    }
+
+    /// Return on a Markdown list item or quote: continues the list with
+    /// the next marker (an unchecked box for tasks, the next number for
+    /// ordered lists), or on an item with nothing after its marker,
+    /// removes the marker. False when the caret's line is neither, or
+    /// there is a selection or several carets, so Return does its usual.
+    pub fn markdownNewline(e: *Editor, gpa: Allocator) !bool {
+        if (e.hasMulti() or e.hasSel()) return false;
+        const b = e.buf;
+        const row = b.lineOf(e.cur);
+        const ls = b.lineStart(row);
+        const l = b.line(row);
+        const p = listPrefix(l) orelse return false;
+        const col = e.cur - ls;
+        if (col < p.len or col > l.len) return false;
+        if (std.mem.trim(u8, l[p.len..], " \t").len == 0) {
+            try e.authored().replace(gpa, ls, ls + l.len, "", e.cur, false);
+            e.select(ls, ls);
+            return true;
+        }
+        var s: std.ArrayList(u8) = .empty;
+        defer s.deinit(gpa);
+        try s.appendSlice(gpa, e.eol);
+        try s.appendSlice(gpa, l[0..p.quote_end]);
+        if (p.bullet) |c| try s.appendSlice(gpa, &.{ c, ' ' });
+        if (p.number) |n| {
+            var num: [32]u8 = undefined;
+            try s.appendSlice(gpa, std.fmt.bufPrint(&num, "{d}{c} ", .{ n +| 1, p.delim }) catch unreachable);
+        }
+        if (p.task != null) try s.appendSlice(gpa, "[ ] ");
+        try e.insertOne(gpa, s.items);
+        return true;
+    }
+
+    /// Checks or unchecks the task box on every line a caret touches as
+    /// one undo step; when none of them has a box, gives each list item an
+    /// unchecked one. False when nothing changed.
+    pub fn toggleMarkdownTask(e: *Editor, gpa: Allocator) !bool {
+        const b = e.buf;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rows = try e.caretRows(a);
+        var boxes = false;
+        for (rows) |i| if (listPrefix(b.line(i))) |p| {
+            if (p.task != null) boxes = true;
+        };
+        var ch: std.ArrayList(Change) = .empty;
+        for (rows) |i| {
+            const l = b.line(i);
+            const p = listPrefix(l) orelse continue;
+            const ls = b.lineStart(i);
+            if (boxes) {
+                const k = p.task orelse continue;
+                try ch.append(a, .{ .start = ls + k, .end = ls + k + 1, .new = if (l[k] == ' ') "x" else " " });
+            } else if (p.bullet != null or p.number != null) {
+                try ch.append(a, .{ .start = ls + p.marker_end, .end = ls + p.marker_end, .new = "[ ] " });
+            }
+        }
+        return e.commitMapped(gpa, ch.items, false);
+    }
+
+    /// Puts `open` and `close` around every selection, or the word at each
+    /// caret, as one undo step; takes them off where they are already
+    /// there, just around or just inside the selection.
+    pub fn wrapSelection(e: *Editor, gpa: Allocator, open: []const u8, close: []const u8) !bool {
+        const b = e.buf;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const g = try e.gather(a);
+        const plans = try a.alloc(Plan, g.list.len);
+        // Carets in one word wrap it once.
+        var prev_end: usize = 0;
+        for (g.list, plans) |c, *p| {
+            var r = span(c);
+            if (r[0] == r[1]) if (e.wordNear(c.cur)) |w| {
+                r = w;
+            };
+            if (r[0] < prev_end) {
+                p.* = .{ .start = prev_end, .end = prev_end };
+                continue;
+            }
+            const n = r[1] - r[0];
+            if (r[0] >= open.len and b.eqlRange(r[0] - open.len, open) and b.eqlRange(r[1], close)) {
+                p.* = .{ .start = r[0] - open.len, .end = r[1] + close.len, .new = try b.dupeRange(a, r[0], r[1]), .cur = n };
+            } else if (n > 0 and n >= open.len + close.len and b.eqlRange(r[0], open) and b.eqlRange(r[1] - close.len, close)) {
+                p.* = .{ .start = r[0], .end = r[1], .new = try b.dupeRange(a, r[0] + open.len, r[1] - close.len), .cur = n - open.len - close.len };
+            } else {
+                const new = try a.alloc(u8, open.len + n + close.len);
+                @memcpy(new[0..open.len], open);
+                b.copyRange(r[0], r[1], new[open.len..][0..n]);
+                @memcpy(new[open.len + n ..], close);
+                p.* = .{ .start = r[0], .end = r[1], .new = new, .anchor = open.len, .cur = open.len + n };
+            }
+            prev_end = p.end;
+        }
+        try e.commit(gpa, plans, g.primary);
+        return true;
+    }
+
+    /// Pasting a URL over a selection makes a Markdown link of it. False,
+    /// changing nothing, unless there is one selection and `clip` is one
+    /// http or https URL.
+    pub fn pasteMarkdownLink(e: *Editor, gpa: Allocator, clip: []const u8) !bool {
+        if (e.hasMulti() or !e.hasSel()) return false;
+        const scheme = if (std.mem.startsWith(u8, clip, "https://")) "https://" else if (std.mem.startsWith(u8, clip, "http://")) "http://" else return false;
+        if (clip.len == scheme.len) return false;
+        for (clip) |c| if (std.ascii.isWhitespace(c)) return false;
+        const b = e.buf;
+        const r = e.sel();
+        const n = r[1] - r[0];
+        const out = try gpa.alloc(u8, n + clip.len + 4);
+        defer gpa.free(out);
+        out[0] = '[';
+        b.copyRange(r[0], r[1], out[1..][0..n]);
+        @memcpy(out[1 + n ..][0..2], "](");
+        @memcpy(out[3 + n ..][0..clip.len], clip);
+        out[out.len - 1] = ')';
+        try e.authored().replace(gpa, r[0], r[1], out, e.cur, false);
+        e.select(r[0] + out.len, r[0] + out.len);
+        return true;
+    }
+
+    /// Grows the selection to the smallest range around it: the word at
+    /// the caret, inside and then around quotes or brackets, the line
+    /// without and then with its break, outer brackets, then everything.
+    /// False when it already covers everything.
+    pub fn expandSelection(e: *Editor, gpa: Allocator) !bool {
+        const b = e.buf;
+        const s = e.sel();
+        var best: ?[2]usize = null;
+        if (s[0] == s[1]) if (e.wordNear(s[0])) |w| consider(&best, s, w);
+        const row_a = b.lineOf(s[0]);
+        const row_z = b.lineOf(s[1]);
+        if (row_a == row_z) {
+            // Quotes pair up along one line, skipping escaped ones.
+            const ls = b.lineStart(row_a);
+            const l = b.line(row_a);
+            var open: ?usize = null;
+            var i: usize = 0;
+            while (i < l.len) : (i += 1) {
+                const c = l[i];
+                if (open) |o| {
+                    if (c == '\\') {
+                        i += 1;
+                    } else if (c == l[o]) {
+                        consider(&best, s, .{ ls + o + 1, ls + i });
+                        consider(&best, s, .{ ls + o, ls + i + 1 });
+                        open = null;
+                    }
+                } else if (c == '"' or c == '\'' or c == '`') open = i;
+            }
+        }
+        enclosingBrackets(b, s, &best);
+        consider(&best, s, .{ b.lineStart(row_a), b.lineEnd(row_z) });
+        consider(&best, s, .{ b.lineStart(row_a), b.lineStop(row_z) });
+        consider(&best, s, .{ 0, b.len() });
+        const r = best orelse return false;
+        try e.sel_stack.append(gpa, .{ e.anchor, e.cur });
+        e.extra.clearRetainingCapacity();
+        e.anchor = r[0];
+        e.cur = r[1];
+        e.want = null;
+        e.typing = false;
+        e.next_from = null;
+        return true;
+    }
+
+    /// Goes back to the selection the last `expandSelection` grew from.
+    pub fn shrinkSelection(e: *Editor) bool {
+        const r = e.sel_stack.pop() orelse return false;
+        e.extra.clearRetainingCapacity();
+        e.anchor = r[0];
+        e.cur = r[1];
+        e.want = null;
+        e.typing = false;
+        e.next_from = null;
+        return true;
+    }
+
+    /// The text Copy takes: each caret's selection, or its line when it
+    /// selects nothing, joined by line endings; or with one caret and no
+    /// selection, its whole line with the line ending.
+    pub fn copyText(e: *Editor, gpa: Allocator) !Clip {
+        const b = e.buf;
+        if (e.hasMulti()) {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const g = try e.gather(arena.allocator());
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(gpa);
+            for (g.list, 0..) |c, i| {
+                if (i > 0) try out.appendSlice(gpa, e.eol);
+                var r = span(c);
+                if (r[0] == r[1]) {
+                    const row = b.lineOf(c.cur);
+                    r = .{ b.lineStart(row), b.lineEnd(row) };
+                }
+                try appendRange(gpa, &out, b, r[0], r[1]);
+            }
+            return .{ .text = try out.toOwnedSlice(gpa), .whole_line = false };
+        }
+        if (e.hasSel()) {
+            const r = e.sel();
+            return .{ .text = try b.dupeRange(gpa, r[0], r[1]), .whole_line = false };
+        }
+        const row = b.lineOf(e.cur);
+        const ls = b.lineStart(row);
+        const stop = b.lineStop(row);
+        const add = if (stop > b.lineEnd(row)) 0 else e.eol.len;
+        const out = try gpa.alloc(u8, stop - ls + add);
+        b.copyRange(ls, stop, out[0 .. stop - ls]);
+        @memcpy(out[stop - ls ..], e.eol[0..add]);
+        return .{ .text = out, .whole_line = true };
+    }
+
+    /// Copies as `copyText` does, then deletes what it copied: the
+    /// selections, or the lines of carets that select nothing.
+    pub fn cutSelectionOrLine(e: *Editor, gpa: Allocator) !Clip {
+        const c = try e.copyText(gpa);
+        errdefer gpa.free(c.text);
+        if (e.hasMulti()) {
+            const b = e.buf;
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const g = try e.gather(arena.allocator());
+            const plans = try arena.allocator().alloc(Plan, g.list.len);
+            for (g.list, plans) |k, *p| {
+                var r = span(k);
+                if (r[0] == r[1]) {
+                    const row = b.lineOf(k.cur);
+                    r = .{ b.lineStart(row), b.lineStop(row) };
+                    if (row + 1 == b.lines() and row > 0) r[0] = b.lineEnd(row - 1);
+                }
+                p.* = .{ .start = r[0], .end = r[1] };
+            }
+            try e.commit(gpa, plans, g.primary);
+        } else if (e.hasSel()) {
+            try e.deleteSelection(gpa);
+        } else try e.deleteLine(gpa);
+        return c;
+    }
+
+    /// Pastes whole lines above the line of each caret, which stays on
+    /// its own line.
+    pub fn pasteWholeLineAbove(e: *Editor, gpa: Allocator, s: []const u8) !void {
+        if (s.len == 0) return;
+        const b = e.buf;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var lines: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s, '\n');
+        while (it.next()) |raw| {
+            try lines.appendSlice(a, if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw);
+            try lines.appendSlice(a, e.eol);
+        }
+        const g = try e.gather(a);
+        var ch: std.ArrayList(Change) = .empty;
+        var last: ?usize = null;
+        for (g.list) |c| {
+            // A selection over several lines pastes above its first one.
+            const row = e.rowsOf(c)[0];
+            if (last == row) continue;
+            last = row;
+            const ls = b.lineStart(row);
+            try ch.append(a, .{ .start = ls, .end = ls, .new = lines.items });
+        }
+        _ = try e.commitMapped(gpa, ch.items, false);
+    }
+
+    /// The lines a transform covers: the selected ones, or every line but
+    /// an empty one after a final line break.
+    fn blockRows(e: *const Editor) [2]usize {
+        if (e.hasSel()) return e.selRows();
+        const b = e.buf;
+        var last = b.lines() - 1;
+        if (last > 0 and b.lineStart(last) == b.len()) last -= 1;
+        return .{ 0, last };
+    }
+
+    /// Writes `lines` over rows `rows` as one undo step, keeping each line
+    /// break where it was, and selects them when they were selected.
+    fn putLines(e: *Editor, gpa: Allocator, rows: [2]usize, lines: []const []const u8) !bool {
+        const b = e.buf;
+        const start = b.lineStart(rows[0]);
+        const end = b.lineEnd(rows[1]);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        for (lines, 0..) |l, k| {
+            if (k > 0) try appendRange(gpa, &out, b, b.lineEnd(rows[0] + k - 1), b.lineStart(rows[0] + k));
+            try out.appendSlice(gpa, l);
+        }
+        if (out.items.len == end - start and b.eqlRange(start, out.items)) return false;
+        const had_sel = e.hasSel();
+        const cur = e.cur;
+        try e.authored().replace(gpa, start, end, out.items, e.cur, false);
+        if (had_sel) {
+            e.select(start, start + out.items.len);
+        } else {
+            const c = @min(cur, b.len());
+            e.select(c, c);
+        }
+        return true;
+    }
+
+    /// Sorts the selected lines, or every line, as one undo step. False
+    /// when they were already in order.
+    pub fn sortLines(e: *Editor, gpa: Allocator, mode: SortMode) !bool {
+        const b = e.buf;
+        const rows = e.blockRows();
+        const lines = try gpa.alloc([]const u8, rows[1] - rows[0] + 1);
+        defer gpa.free(lines);
+        for (lines, rows[0]..) |*l, i| l.* = b.line(i);
+        // `line` copies a line the gap splits, so take a stable copy of it.
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        for (lines) |*l| l.* = try arena.allocator().dupe(u8, l.*);
+        std.mem.sort([]const u8, lines, mode, lineLess);
+        return e.putLines(gpa, rows, lines);
+    }
+
+    /// Removes repeated lines among the selected lines, or every line,
+    /// keeping each first one, as one undo step. Returns how many went.
+    pub fn dedupeLines(e: *Editor, gpa: Allocator) !usize {
+        const b = e.buf;
+        const rows = e.blockRows();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (rows[0]..rows[1] + 1) |i| {
+            const l = try a.dupe(u8, b.line(i));
+            const got = try seen.getOrPut(a, l);
+            if (!got.found_existing) try kept.append(a, l);
+        }
+        const removed = rows[1] - rows[0] + 1 - kept.items.len;
+        if (removed == 0) return 0;
+        // The dropped lines' breaks go with them: rewrite through the block's end.
+        const start = b.lineStart(rows[0]);
+        const end = b.lineEnd(rows[1]);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        for (kept.items, 0..) |l, k| {
+            if (k > 0) try appendRange(gpa, &out, b, b.lineEnd(rows[0] + k - 1), b.lineStart(rows[0] + k));
+            try out.appendSlice(gpa, l);
+        }
+        const had_sel = e.hasSel();
+        const cur = e.cur;
+        try e.authored().replace(gpa, start, end, out.items, e.cur, false);
+        if (had_sel) {
+            e.select(start, start + out.items.len);
+        } else {
+            const c = @min(cur, b.len());
+            e.select(c, c);
+        }
+        return removed;
+    }
+
+    /// Upper, lower or title cases every selection, or the word at each
+    /// caret, as one undo step. Cases keep their byte lengths, so every
+    /// caret stays where it was. False when nothing changed.
+    pub fn transformCase(e: *Editor, gpa: Allocator, mode: CaseMode) !bool {
+        const b = e.buf;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const g = try e.gather(a);
+        var ch: std.ArrayList(Change) = .empty;
+        var prev_end: usize = 0;
+        for (g.list) |c| {
+            var r = span(c);
+            if (r[0] == r[1]) r = e.wordNear(c.cur) orelse continue;
+            r[0] = @max(r[0], prev_end);
+            if (r[0] >= r[1]) continue;
+            prev_end = r[1];
+            const old = try b.dupeRange(a, r[0], r[1]);
+            const new = try caseMapped(a, old, mode);
+            std.debug.assert(new.len == old.len);
+            if (!std.mem.eql(u8, old, new)) try ch.append(a, .{ .start = r[0], .end = r[1], .new = new });
+        }
+        return e.commitMapped(gpa, ch.items, false);
+    }
 };
 
-/// How a search matches: its case rule, and whether a match must be a whole
-/// word.
+/// Where `p` goes when `ch`, in document order, are applied: past an
+/// insertion at it, as far into a replacement as it was into the old
+/// text, and staying at the start of one it was at.
+fn mapPos(ch: []const Change, p: usize) usize {
+    var shift: isize = 0;
+    for (ch) |c| {
+        if (p < c.start or (p == c.start and c.start < c.end)) break;
+        if (p < c.end) return @intCast(@as(isize, @intCast(c.start + @min(p - c.start, c.new.len))) + shift);
+        shift += @as(isize, @intCast(c.new.len)) - @as(isize, @intCast(c.end - c.start));
+    }
+    return @intCast(@as(isize, @intCast(p)) + shift);
+}
+
+fn appendRange(gpa: Allocator, out: *std.ArrayList(u8), b: *const Buffer, start: usize, end: usize) !void {
+    const parts = b.rangeSlices(start, end);
+    try out.appendSlice(gpa, parts[0]);
+    try out.appendSlice(gpa, parts[1]);
+}
+
+/// Bytes of indent Shift-Tab removes from `l`: one tab, or up to `tw` spaces.
+fn outdentBytes(l: []const u8, tw: usize) usize {
+    if (l.len > 0 and l[0] == '\t') return 1;
+    var del: usize = 0;
+    while (del < l.len and del < tw and l[del] == ' ') del += 1;
+    return del;
+}
+
+/// Whether an opener typed before byte `next` gets its closer too.
+fn opensPair(next: u8) bool {
+    return next == ' ' or next == '\t' or next == '\n' or next == '\r' or isCloser(next) or next == ',' or next == ';';
+}
+
+/// Keeps the tightest range around the selection `s` that is larger than it.
+fn consider(best: *?[2]usize, s: [2]usize, r: [2]usize) void {
+    if (r[0] > s[0] or r[1] < s[1] or r[1] - r[0] <= s[1] - s[0]) return;
+    if (best.*) |cur| if (cur[1] - cur[0] <= r[1] - r[0]) return;
+    best.* = r;
+}
+
+/// Offers the inside and outside of the nearest bracket pair around `s`.
+fn enclosingBrackets(b: *const Buffer, s: [2]usize, best: *?[2]usize) void {
+    var depth: [3]usize = @splat(0);
+    var i = s[0];
+    var n: usize = 0;
+    while (i > 0 and n < bracket_scan_cap) : (n += 1) {
+        i -= 1;
+        const c = b.byteAt(i);
+        const k: usize = switch (c) {
+            '(', ')' => 0,
+            '[', ']' => 1,
+            '{', '}' => 2,
+            else => continue,
+        };
+        if (c == ')' or c == ']' or c == '}') {
+            depth[k] += 1;
+            continue;
+        }
+        if (depth[k] > 0) {
+            depth[k] -= 1;
+            continue;
+        }
+        const z = matchingBracketAtBuf(b, i) orelse continue;
+        if (z + 1 < s[1]) continue;
+        consider(best, s, .{ i + 1, z });
+        consider(best, s, .{ i, z + 1 });
+        return;
+    }
+}
+
+/// A Markdown list or quote line's prefix: `len` bytes of indent, quote
+/// markers and list marker (with its task box), `quote_end` where the
+/// indent and quote markers end, `marker_end` where the list marker ends,
+/// and `task` the offset of the character inside the box.
+const ListPrefix = struct {
+    len: usize,
+    quote_end: usize,
+    marker_end: usize,
+    bullet: ?u8 = null,
+    number: ?u64 = null,
+    delim: u8 = '.',
+    task: ?usize = null,
+};
+
+fn listPrefix(l: []const u8) ?ListPrefix {
+    var i = leadingWs(l);
+    var quoted = false;
+    while (i < l.len and l[i] == '>') {
+        quoted = true;
+        i += 1;
+        if (i < l.len and l[i] == ' ') i += 1;
+    }
+    var p: ListPrefix = .{ .len = i, .quote_end = i, .marker_end = i };
+    if (i + 1 < l.len and (l[i] == '-' or l[i] == '*' or l[i] == '+') and l[i + 1] == ' ') {
+        p.bullet = l[i];
+        i += 2;
+    } else {
+        var j = i;
+        while (j < l.len and j - i < 9 and std.ascii.isDigit(l[j])) j += 1;
+        if (j > i and j + 1 < l.len and (l[j] == '.' or l[j] == ')') and l[j + 1] == ' ') {
+            p.number = std.fmt.parseInt(u64, l[i..j], 10) catch unreachable;
+            p.delim = l[j];
+            i = j + 2;
+        }
+    }
+    if (p.bullet == null and p.number == null) return if (quoted) p else null;
+    p.marker_end = i;
+    if (i + 2 < l.len and l[i] == '[' and (l[i + 1] == ' ' or l[i + 1] == 'x' or l[i + 1] == 'X') and l[i + 2] == ']' and (i + 3 == l.len or l[i + 3] == ' ')) {
+        p.task = i + 1;
+        i += 3;
+        if (i < l.len) i += 1;
+    }
+    p.len = i;
+    return p;
+}
+
+fn lineLess(mode: SortMode, a: []const u8, b: []const u8) bool {
+    return switch (mode) {
+        .asc => std.mem.lessThan(u8, a, b),
+        .desc => std.mem.lessThan(u8, b, a),
+        .asc_ci => std.ascii.lessThanIgnoreCase(a, b),
+        .numeric => numOrder(a, b) == .lt,
+    };
+}
+
+/// The number a line starts with, after any indent, as written: its sign,
+/// its integer digits without leading zeros, and its fraction digits
+/// without trailing ones.
+const Num = struct { neg: bool, int: []const u8, frac: []const u8 };
+
+fn numKey(l: []const u8) ?Num {
+    var i = leadingWs(l);
+    var neg = false;
+    if (i < l.len and (l[i] == '-' or l[i] == '+')) {
+        neg = l[i] == '-';
+        i += 1;
+    }
+    const s = i;
+    while (i < l.len and std.ascii.isDigit(l[i])) i += 1;
+    if (i == s) return null;
+    const int = std.mem.trimStart(u8, l[s..i], "0");
+    var frac: []const u8 = "";
+    if (i + 1 < l.len and l[i] == '.' and std.ascii.isDigit(l[i + 1])) {
+        const f = i + 1;
+        i = f;
+        while (i < l.len and std.ascii.isDigit(l[i])) i += 1;
+        frac = std.mem.trimEnd(u8, l[f..i], "0");
+    }
+    return .{ .neg = neg and (int.len > 0 or frac.len > 0), .int = int, .frac = frac };
+}
+
+/// Orders lines by the number they start with; lines without one go last.
+fn numOrder(a: []const u8, b: []const u8) std.math.Order {
+    const x = numKey(a) orelse return if (numKey(b) == null) .eq else .gt;
+    const y = numKey(b) orelse return .lt;
+    if (x.neg != y.neg) return if (x.neg) .lt else .gt;
+    var o = std.math.order(x.int.len, y.int.len);
+    if (o == .eq) o = std.mem.order(u8, x.int, y.int);
+    if (o == .eq) o = std.mem.order(u8, x.frac, y.frac);
+    return if (x.neg) o.invert() else o;
+}
+
+/// `s` in upper, lower or title case, from `a`. Letters of the Latin,
+/// Greek and Cyrillic alphabets change; everything else stays as written.
+fn caseMapped(a: Allocator, s: []const u8, mode: CaseMode) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(a, s.len);
+    var word = false;
+    var i: usize = 0;
+    while (i < s.len) {
+        const d = decode(s, i);
+        const valid = !(d.cp == 0xFFFD and d.len == 1);
+        const upper = switch (mode) {
+            .upper => true,
+            .lower => false,
+            .title => !word,
+        };
+        if (!valid) {
+            try out.append(a, s[i]);
+        } else {
+            const cp = if (upper) upperOf(d.cp) else lowerOf(d.cp);
+            var enc: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &enc) catch unreachable;
+            try out.appendSlice(a, enc[0..n]);
+        }
+        word = class(s[i]) == 0;
+        i += d.len;
+    }
+    return out.items;
+}
+
+fn upperOf(cp: u21) u21 {
+    return switch (cp) {
+        'a'...'z' => cp - 32,
+        0xE0...0xFE => if (cp == 0xF7) cp else cp - 32,
+        0xFF => 0x178,
+        0x100...0x137, 0x14A...0x177 => cp & ~@as(u21, 1),
+        0x139...0x148, 0x179...0x17E => if (cp % 2 == 0) cp - 1 else cp,
+        0x3B1...0x3C9 => if (cp == 0x3C2) 0x3A3 else cp - 32,
+        0x430...0x44F => cp - 32,
+        0x450...0x45F => cp - 80,
+        else => cp,
+    };
+}
+
+fn lowerOf(cp: u21) u21 {
+    return switch (cp) {
+        'A'...'Z' => cp + 32,
+        0xC0...0xDE => if (cp == 0xD7) cp else cp + 32,
+        0x178 => 0xFF,
+        0x100...0x137, 0x14A...0x177 => cp | 1,
+        0x139...0x148, 0x179...0x17E => if (cp % 2 == 1) cp + 1 else cp,
+        0x391...0x3A9 => if (cp == 0x3A2) cp else cp + 32,
+        0x410...0x42F => cp + 32,
+        0x400...0x40F => cp + 80,
+        else => cp,
+    };
+}
+
+/// How a search matches: its case rule, whether a match must be a whole
+/// word, and whether the query is a regular expression.
 pub const SearchOpts = struct {
     pub const CaseMode = enum { smart, sensitive, insensitive };
 
     /// `smart` ignores case unless the query has an uppercase letter.
-    case_mode: CaseMode = .smart,
+    case_mode: SearchOpts.CaseMode = .smart,
     /// A match that starts or ends with a word character must not continue
     /// a word on that side.
     whole_word: bool = false,
+    /// The query is an ICU regular expression, and replacements fill in
+    /// `$1`, `$2` from its groups.
+    regex: bool = false,
 
     pub fn sensitive(o: SearchOpts, q: []const u8) bool {
         return switch (o.case_mode) {
-            .smart => for (q) |c| {
-                if (std.ascii.isUpper(c)) break true;
-            } else false,
+            .smart => if (o.regex) patternHasUpper(q) else regex.hasUnicodeUpper(q),
             .sensitive => true,
             .insensitive => false,
         };
     }
 };
 
+/// Whether a pattern has an uppercase letter outside escapes like `\S`.
+fn patternHasUpper(q: []const u8) bool {
+    var i: usize = 0;
+    var wide = false;
+    while (i < q.len) : (i += 1) {
+        if (q[i] == '\\') {
+            i += 1;
+        } else if (std.ascii.isUpper(q[i])) {
+            return true;
+        } else if (q[i] >= 0x80) wide = true;
+    }
+    return wide and regex.hasUnicodeUpper(q);
+}
+
+/// How a literal query compares: byte for byte, folding ASCII case, or
+/// folding case in every script when the query has non-ASCII bytes.
+const Rule = enum { exact, ascii, unicode };
+
+fn ruleOf(sensitive: bool, q: []const u8) Rule {
+    if (sensitive) return .exact;
+    for (q) |c| if (c >= 0x80) return .unicode;
+    return .ascii;
+}
+
 /// Whether `q` matches `t` at `i`, and with `whole`, also sits on word
 /// boundaries on each side that starts or ends with a word character.
 pub fn matches(t: []const u8, i: usize, q: []const u8, sensitive: bool, whole: bool) bool {
+    return matchAt(t, i, q, ruleOf(sensitive, q), whole);
+}
+
+fn matchAt(t: []const u8, i: usize, q: []const u8, rule: Rule, whole: bool) bool {
     if (i > t.len or q.len > t.len - i) return false;
     const sub = t[i .. i + q.len];
-    if (!(if (sensitive) std.mem.eql(u8, sub, q) else std.ascii.eqlIgnoreCase(sub, q))) return false;
+    const same = switch (rule) {
+        .exact => std.mem.eql(u8, sub, q),
+        .ascii => std.ascii.eqlIgnoreCase(sub, q),
+        // Foundation folds only valid text; anything else compares as bytes.
+        .unicode => std.ascii.eqlIgnoreCase(sub, q) or (std.unicode.utf8ValidateSlice(sub) and
+            std.unicode.utf8ValidateSlice(q) and regex.eqlIgnoreCaseUnicode(sub, q)),
+    };
+    if (!same) return false;
     if (charStart(t, i) != i or charStart(t, i + q.len) != i + q.len) return false;
     if (!whole or q.len == 0) return true;
     const z = i + q.len;
@@ -802,62 +2386,104 @@ fn findEitherBack(t: []const u8, lo: usize, hi: usize, a: u8, b: u8) ?usize {
     return null;
 }
 
+/// Whether a folded match of a query starting with non-ASCII byte `q0`
+/// could start at byte `c`: the same byte, or a lead byte of the same length.
+fn foldStart(c: u8, q0: u8) bool {
+    if (c == q0) return true;
+    if (c < 0xC0) return false;
+    const n = std.unicode.utf8ByteSequenceLength(c) catch return false;
+    const m = std.unicode.utf8ByteSequenceLength(q0) catch return false;
+    return n == m;
+}
+
 /// Next spot at or after `i`, before `stop`, where `q` could start.
-fn candidate(t: []const u8, i: usize, stop: usize, q: []const u8, sensitive: bool) ?usize {
-    if (sensitive) {
-        if (q.len <= 4) return std.mem.indexOfScalarPos(u8, t[0..stop], i, q[0]);
-        return std.mem.indexOfPos(u8, t[0 .. stop + q.len - 1], i, q);
+fn candidate(t: []const u8, i: usize, stop: usize, q: []const u8, rule: Rule) ?usize {
+    switch (rule) {
+        .exact => {
+            if (q.len <= 4) return std.mem.indexOfScalarPos(u8, t[0..stop], i, q[0]);
+            return std.mem.indexOfPos(u8, t[0 .. stop + q.len - 1], i, q);
+        },
+        .ascii => return findEither(t[0..stop], i, std.ascii.toLower(q[0]), std.ascii.toUpper(q[0])),
+        .unicode => {
+            if (q[0] < 0x80) return findEither(t[0..stop], i, std.ascii.toLower(q[0]), std.ascii.toUpper(q[0]));
+            var j = i;
+            while (j < stop) : (j += 1) if (foldStart(t[j], q[0])) return j;
+            return null;
+        },
     }
-    return findEither(t[0..stop], i, std.ascii.toLower(q[0]), std.ascii.toUpper(q[0]));
 }
 
 /// Last spot in `[lo, hi)` where `q` could start.
-fn candidateBack(t: []const u8, lo: usize, hi: usize, q: []const u8, sensitive: bool) ?usize {
-    if (sensitive) {
-        if (q.len <= 4) return findEitherBack(t, lo, hi, q[0], q[0]);
-        const k = std.mem.lastIndexOf(u8, t[lo .. hi + q.len - 1], q) orelse return null;
-        return lo + k;
+fn candidateBack(t: []const u8, lo: usize, hi: usize, q: []const u8, rule: Rule) ?usize {
+    switch (rule) {
+        .exact => {
+            if (q.len <= 4) return findEitherBack(t, lo, hi, q[0], q[0]);
+            const k = std.mem.lastIndexOf(u8, t[lo .. hi + q.len - 1], q) orelse return null;
+            return lo + k;
+        },
+        .ascii => return findEitherBack(t, lo, hi, std.ascii.toLower(q[0]), std.ascii.toUpper(q[0])),
+        .unicode => {
+            if (q[0] < 0x80) return findEitherBack(t, lo, hi, std.ascii.toLower(q[0]), std.ascii.toUpper(q[0]));
+            var j = hi;
+            while (j > lo) {
+                j -= 1;
+                if (foldStart(t[j], q[0])) return j;
+            }
+            return null;
+        },
     }
-    return findEitherBack(t, lo, hi, std.ascii.toLower(q[0]), std.ascii.toUpper(q[0]));
 }
 
 /// First match of `q` at or after `from`, before `stop`, without wrapping.
 pub fn nextMatch(t: []const u8, q: []const u8, from: usize, stop: usize, opts: SearchOpts) ?usize {
     if (q.len == 0 or q.len > t.len) return null;
     const end = @min(stop, t.len - q.len + 1);
-    const sensitive = opts.sensitive(q);
+    const rule = ruleOf(opts.sensitive(q), q);
     var i = from;
     while (i < end) {
-        const p = candidate(t, i, end, q, sensitive) orelse return null;
-        if (matches(t, p, q, sensitive, opts.whole_word)) return p;
+        const p = candidate(t, i, end, q, rule) orelse return null;
+        if (matchAt(t, p, q, rule, opts.whole_word)) return p;
         i = p + 1;
     }
     return null;
 }
 
+/// `nextMatch` that also takes regular expressions, whose matches end by
+/// `stop`. Fails with `error.InvalidPattern` for a bad pattern.
+pub fn nextMatchWith(gpa: Allocator, t: []const u8, q: []const u8, from: usize, stop: usize, opts: SearchOpts) !?Match {
+    if (opts.regex) return regex.findNext(gpa, t, q, from, @min(stop, t.len), !opts.sensitive(q), opts.whole_word);
+    const p = nextMatch(t, q, from, stop, opts) orelse return null;
+    return .{ .start = p, .end = p + q.len };
+}
+
 /// The match of `q` at or after `from`, or the last one before `from` when
 /// `back`, wrapping around.
 pub fn searchWith(t: []const u8, q: []const u8, from: usize, back: bool, opts: SearchOpts) ?usize {
-    if (q.len == 0 or q.len > t.len) return null;
-    const end = t.len - q.len + 1;
-    const start = @min(from, end);
-    const sensitive = opts.sensitive(q);
+    return searchRange(t, q, from, back, opts, 0, t.len);
+}
+
+/// `searchWith` for matches inside `lo..hi`, wrapping around inside it.
+fn searchRange(t: []const u8, q: []const u8, from: usize, back: bool, opts: SearchOpts, lo: usize, hi: usize) ?usize {
+    if (q.len == 0 or hi > t.len or lo > hi or q.len > hi - lo) return null;
+    const end = hi - q.len + 1;
+    const start = std.math.clamp(from, lo, end);
+    const rule = ruleOf(opts.sensitive(q), q);
     for (0..2) |pass| {
         if (!back) {
-            var i: usize = if (pass == 0) start else 0;
+            var i: usize = if (pass == 0) start else lo;
             const stop = if (pass == 0) end else start;
             while (i < stop) {
-                const p = candidate(t, i, stop, q, sensitive) orelse break;
-                if (matches(t, p, q, sensitive, opts.whole_word)) return p;
+                const p = candidate(t, i, stop, q, rule) orelse break;
+                if (matchAt(t, p, q, rule, opts.whole_word)) return p;
                 i = p + 1;
             }
         } else {
-            const lo: usize = if (pass == 0) 0 else start;
-            var hi: usize = if (pass == 0) start else end;
-            while (hi > lo) {
-                const p = candidateBack(t, lo, hi, q, sensitive) orelse break;
-                if (matches(t, p, q, sensitive, opts.whole_word)) return p;
-                hi = p;
+            const l: usize = if (pass == 0) lo else start;
+            var h: usize = if (pass == 0) start else end;
+            while (h > l) {
+                const p = candidateBack(t, l, h, q, rule) orelse break;
+                if (matchAt(t, p, q, rule, opts.whole_word)) return p;
+                h = p;
             }
         }
     }
@@ -871,20 +2497,35 @@ pub const count_cap = 10_000;
 /// Non-overlapping matches ending at or before `before`, and in all the
 /// text, both counted up to `count_cap`.
 pub fn countMatches(t: []const u8, q: []const u8, before: usize, opts: SearchOpts) [2]usize {
+    return countRange(t, q, before, opts, 0, t.len);
+}
+
+fn countRange(t: []const u8, q: []const u8, before: usize, opts: SearchOpts, lo: usize, hi: usize) [2]usize {
     var n = [2]usize{ 0, 0 };
-    if (q.len == 0 or q.len > t.len) return n;
-    const sensitive = opts.sensitive(q);
-    const end = t.len - q.len + 1;
-    var i: usize = 0;
+    if (q.len == 0 or hi > t.len or lo > hi or q.len > hi - lo) return n;
+    const rule = ruleOf(opts.sensitive(q), q);
+    const end = hi - q.len + 1;
+    var i: usize = lo;
     while (i < end and n[1] < count_cap) {
-        const p = candidate(t, i, end, q, sensitive) orelse break;
-        if (matches(t, p, q, sensitive, opts.whole_word)) {
+        const p = candidate(t, i, end, q, rule) orelse break;
+        if (matchAt(t, p, q, rule, opts.whole_word)) {
             n[0] += @intFromBool(p + q.len <= before);
             n[1] += 1;
             i = p + q.len;
         } else i = p + 1;
     }
     return n;
+}
+
+/// `countMatches` inside `range` when given, with regular expressions
+/// when `opts.regex`. Fails with `error.InvalidPattern` for a bad pattern.
+pub fn countMatchesInRange(gpa: Allocator, t: []const u8, q: []const u8, before: usize, opts: SearchOpts, range: ?[2]usize) ![2]usize {
+    const r = range orelse [2]usize{ 0, t.len };
+    if (opts.regex) {
+        if (q.len == 0) return .{ 0, 0 };
+        return regex.countMatches(gpa, t, q, before, r[0], r[1], count_cap, !opts.sensitive(q), opts.whole_word);
+    }
+    return countRange(t, q, before, opts, r[0], r[1]);
 }
 
 fn leadingWs(l: []const u8) usize {
@@ -914,24 +2555,41 @@ fn isCloser(c: u8) bool {
     return c == ')' or c == ']' or c == '}' or c == '"' or c == '\'' or c == '`';
 }
 
-pub fn wordLeft(t: []const u8, from: usize) usize {
+fn wordLeftIn(t: anytype, from: usize) usize {
     var i = from;
-    while (i > 0 and class(t[i - 1]) == 1) i -= 1;
-    if (i > 0 and t[i - 1] == '\n') return if (i > 1 and t[i - 2] == '\r') i - 2 else i - 1;
+    while (i > 0 and class(t.byteAt(i - 1)) == 1) i -= 1;
+    if (i > 0 and t.byteAt(i - 1) == '\n') return if (i > 1 and t.byteAt(i - 2) == '\r') i - 2 else i - 1;
     if (i == 0) return 0;
-    const k = class(t[i - 1]);
-    while (i > 0 and class(t[i - 1]) == k) i -= 1;
+    const k = class(t.byteAt(i - 1));
+    while (i > 0 and class(t.byteAt(i - 1)) == k) i -= 1;
     return i;
 }
 
-fn wordRight(t: []const u8, from: usize) usize {
+fn wordRightIn(t: anytype, from: usize) usize {
+    const n = t.len();
     var i = from;
-    while (i < t.len and class(t[i]) == 1) i += 1;
-    if (i < t.len and class(t[i]) == 2) return if (t[i] == '\r' and i + 1 < t.len and t[i + 1] == '\n') i + 2 else i + 1;
-    if (i == t.len) return i;
-    const k = class(t[i]);
-    while (i < t.len and class(t[i]) == k) i += 1;
+    while (i < n and class(t.byteAt(i)) == 1) i += 1;
+    if (i < n and class(t.byteAt(i)) == 2) return if (t.byteAt(i) == '\r' and i + 1 < n and t.byteAt(i + 1) == '\n') i + 2 else i + 1;
+    if (i == n) return i;
+    const k = class(t.byteAt(i));
+    while (i < n and class(t.byteAt(i)) == k) i += 1;
     return i;
+}
+
+pub fn wordLeft(t: []const u8, from: usize) usize {
+    return wordLeftIn(Bytes{ .s = t }, from);
+}
+
+pub fn wordRight(t: []const u8, from: usize) usize {
+    return wordRightIn(Bytes{ .s = t }, from);
+}
+
+pub fn wordLeftBuf(b: *const Buffer, from: usize) usize {
+    return wordLeftIn(b, from);
+}
+
+pub fn wordRightBuf(b: *const Buffer, from: usize) usize {
+    return wordRightIn(b, from);
 }
 
 pub fn nextChar(t: []const u8, i: usize) usize {
@@ -951,6 +2609,15 @@ pub fn charStart(t: []const u8, i: usize) usize {
         if (t[j] & 0xC0 != 0x80) return if (decode(t, j).len > i - j) j else i;
     }
     return i;
+}
+
+/// `charStart` in a buffer, reading only the line around `pos`: a line
+/// break is never a continuation byte, so no character crosses one.
+pub fn charStartBuf(b: *const Buffer, pos: usize) usize {
+    if (pos >= b.len() or b.byteAt(pos) & 0xC0 != 0x80) return pos;
+    const row = b.lineOf(pos);
+    const ls = b.lineStart(row);
+    return ls + charStart(b.line(row), pos - ls);
 }
 
 pub fn prevChar(t: []const u8, i: usize) usize {
@@ -1008,6 +2675,17 @@ pub fn nextCluster(t: []const u8, i: usize) usize {
     return nextClusterFrom(t, i, decode(t, i));
 }
 
+/// `nextCluster` in a buffer, reading only the line around `pos`, since
+/// control characters end every cluster.
+pub fn nextClusterBuf(b: *const Buffer, pos: usize) usize {
+    if (pos >= b.len()) return b.len();
+    const row = b.lineOf(pos);
+    const ls = b.lineStart(row);
+    const l = b.line(row);
+    if (pos - ls >= l.len) return pos + 1;
+    return ls + nextCluster(l, pos - ls);
+}
+
 /// The start of the user-visible character that ends at `i`; the reverse of
 /// `nextCluster`.
 pub fn prevCluster(t: []const u8, i: usize) usize {
@@ -1039,6 +2717,17 @@ pub fn prevCluster(t: []const u8, i: usize) usize {
         break;
     }
     return p;
+}
+
+/// `prevCluster` in a buffer, reading only the line around `pos`.
+pub fn prevClusterBuf(b: *const Buffer, pos: usize) usize {
+    if (pos == 0) return 0;
+    const row = b.lineOf(pos);
+    const ls = b.lineStart(row);
+    if (pos == ls) return pos - 1;
+    const l = b.line(row);
+    if (pos - ls > l.len) return pos - 1;
+    return ls + prevCluster(l, pos - ls);
 }
 
 /// Whether `s` is one user-visible character, by `nextCluster`.
@@ -1106,8 +2795,18 @@ pub const bracket_scan_cap = 1 << 20;
 /// kind. Null when `pos` isn't a bracket or its partner isn't within
 /// `bracket_scan_cap` bytes.
 pub fn matchingBracketAt(t: []const u8, pos: usize) ?usize {
-    if (pos >= t.len) return null;
-    const c = t[pos];
+    return matchingBracketIn(Bytes{ .s = t }, pos);
+}
+
+/// `matchingBracketAt` read through a buffer, without moving its gap.
+pub fn matchingBracketAtBuf(b: *const Buffer, pos: usize) ?usize {
+    return matchingBracketIn(b, pos);
+}
+
+fn matchingBracketIn(t: anytype, pos: usize) ?usize {
+    const n = t.len();
+    if (pos >= n) return null;
+    const c = t.byteAt(pos);
     const other: u8 = switch (c) {
         '(' => ')',
         ')' => '(',
@@ -1123,14 +2822,15 @@ pub fn matchingBracketAt(t: []const u8, pos: usize) ?usize {
     for (0..bracket_scan_cap) |_| {
         if (fwd) {
             i += 1;
-            if (i >= t.len) return null;
+            if (i >= n) return null;
         } else {
             if (i == 0) return null;
             i -= 1;
         }
-        if (t[i] == c) {
+        const x = t.byteAt(i);
+        if (x == c) {
             depth += 1;
-        } else if (t[i] == other) {
+        } else if (x == other) {
             if (depth == 0) return i;
             depth -= 1;
         }
@@ -1540,12 +3240,12 @@ test "newline keeps untouched wrap counts and incremental counts match a full co
     }.f;
     var e = try Editor.init(gpa_t, "abcdefghijklmnop\nabcde fghij\nabcdefghijklmnopqrst");
     defer e.deinit(gpa_t);
-    const b = &e.buf;
+    const b = e.buf;
     b.wraps_cols = 8;
     try b.wraps.resize(gpa_t, b.lines());
     for (b.wraps.items, 0..) |*w, i| w.* = testRowCount(b.line(i), b.wraps_cols);
     try t_.expectEqualSlices(u32, &.{ 2, 2, 3 }, b.wraps.items);
-    e.moveTo(b.starts.items[1] + 5, false);
+    e.moveTo(b.lineStart(1) + 5, false);
     try e.insert(gpa_t, "\n");
     try t_.expectEqualSlices(u32, &.{ 2, 0, 0, 3 }, b.wraps.items);
     try t_.expectEqual(@as(usize, 1), b.wraps_from);
@@ -1926,18 +3626,18 @@ test "backward searchWith handles long, short, SIMD blocks, and whole-word match
     try t_.expectEqual(@as(?usize, 16), searchWith(wlong, "prefixword", wlong.len, true, .{ .whole_word = true }));
 }
 
-test "indentMarks detects tab, two-space, and four-space lines and stops early" {
+test "indentMarks reads the step between lines, and tabs when they hold their own" {
     var e1 = try Editor.init(gpa_t, "fn a()\n\tb\n  c\n    d\n");
     defer e1.deinit(gpa_t);
-    try t_.expectEqual(IndentMarks{ .tab = true, .two = true, .four = true }, indentMarks(&e1.buf));
+    try t_.expectEqual(IndentMarks{ .spaces = 2 }, indentMarks(e1.buf));
 
     var e2 = try Editor.init(gpa_t, "\tfirst\n  second\n");
     defer e2.deinit(gpa_t);
-    try t_.expectEqual(IndentMarks{ .tab = false, .two = true, .four = false }, indentMarks(&e2.buf));
+    try t_.expectEqual(IndentMarks{ .tab = true }, indentMarks(e2.buf));
 
     var e3 = try Editor.init(gpa_t, "a\n    b\n");
     defer e3.deinit(gpa_t);
-    try t_.expectEqual(IndentMarks{ .tab = false, .two = true, .four = true }, indentMarks(&e3.buf));
+    try t_.expectEqual(IndentMarks{ .spaces = 4 }, indentMarks(e3.buf));
 
     const owned = try gpa_t.dupe(u8, "a\r\n\tb\r\n");
     var e4 = try Editor.initOwned(gpa_t, owned);
@@ -2099,7 +3799,7 @@ test "editor regression: deletion and replacement allocation failures preserve c
             }
             e.want = 7;
             e.typing = typing;
-            inline for (.{ "text", "starts", "undos", "redos" }) |field| {
+            inline for (.{ "raw", "starts", "undos", "redos" }) |field| {
                 const list = &@field(e.buf, field);
                 list.* = .fromOwnedSlice(try list.toOwnedSlice(gpa_t));
             }
@@ -2124,7 +3824,9 @@ test "editor regression: deletion and replacement allocation failures preserve c
             }
         }
 
-        fn expectState(want: *const Editor, got: *const Editor) !void {
+        /// Compares what the editors hold, flattening both so the gap's
+        /// place, which a failed edit may have moved, doesn't count.
+        fn expectState(want: *Editor, got: *Editor) !void {
             try t_.expectEqualStrings(want.text(), got.text());
             inline for (.{ "cur", "anchor", "want", "typing" }) |field| {
                 try t_.expectEqual(@field(want, field), @field(got, field));
@@ -2190,4 +3892,674 @@ test "editor regression: deletion and replacement allocation failures preserve c
             }
         }
     }
+}
+
+test "typing, motion and deletes keep the gap where the caret is" {
+    var e = try Editor.init(gpa_t, "hello (wide) world");
+    defer e.deinit(gpa_t);
+    e.moveTo(5, false);
+    try e.insert(gpa_t, "x");
+    e.move(.right, false);
+    e.move(.word_right, false);
+    e.move(.word_left, false);
+    try e.deleteBack(gpa_t, .char);
+    try t_.expect(e.buf.gap_end < e.buf.raw.items.len);
+    try t_.expectEqual(@as(?[2]usize, .{ 7, 11 }), e.wordAt(8));
+    e.moveTo(6, false);
+    try t_.expectEqual(@as(?[2]usize, .{ 6, 11 }), e.matchingBracket());
+    try t_.expect(e.buf.gap_end < e.buf.raw.items.len);
+    try t_.expectEqual(e.buf.len(), e.len());
+    try t_.expectEqualStrings("hellox(wide) world", e.text());
+}
+
+test "buffer-aware character, cluster, word and bracket helpers match the slice ones" {
+    const src = "a\u{1F44D}\u{1F3FD} (é\r\nx\u{0301}) [\x80] \u{1F1EF}\u{1F1F5}.end";
+    for (0..src.len + 1) |gap| {
+        var e = try Editor.init(gpa_t, src);
+        defer e.deinit(gpa_t);
+        // Park the gap at `gap` with an edit and its undo.
+        try e.buf.replace(gpa_t, gap, gap, "z", 0, false);
+        _ = try e.buf.undo(gpa_t);
+        const b = e.buf;
+        const t = try b.dupeRange(gpa_t, 0, b.len());
+        defer gpa_t.free(t);
+        try t_.expectEqualStrings(src, t);
+        for (0..t.len + 1) |i| {
+            try t_.expectEqual(charStart(t, i), charStartBuf(b, i));
+            try t_.expectEqual(wordLeft(t, i), wordLeftBuf(b, i));
+            try t_.expectEqual(wordRight(t, i), wordRightBuf(b, i));
+            try t_.expectEqual(matchingBracketAt(t, i), matchingBracketAtBuf(b, i));
+            if (charStart(t, i) == i) {
+                try t_.expectEqual(nextCluster(t, i), nextClusterBuf(b, i));
+                try t_.expectEqual(prevCluster(t, i), prevClusterBuf(b, i));
+            }
+        }
+    }
+}
+
+test "regex find selects matches and replacements fill in groups" {
+    var e = try Editor.init(gpa_t, "a1 b22 c3");
+    defer e.deinit(gpa_t);
+    const re: SearchOpts = .{ .regex = true };
+    const pat = "([a-z])(\\d+)";
+    try t_.expect(try e.findInRange(gpa_t, pat, 1, false, re, null));
+    try t_.expectEqual([2]usize{ 3, 6 }, e.sel());
+    try t_.expect(try e.replaceOneWith(gpa_t, pat, "$2$1", re));
+    try t_.expectEqualStrings("a1 22b c3", e.text());
+    try t_.expect(!try e.replaceOneWith(gpa_t, pat, "$2$1", re));
+    try t_.expect(try e.findInRange(gpa_t, pat, 0, true, re, null));
+    try t_.expectEqual([2]usize{ 7, 9 }, e.sel());
+    var spots: [2][2]usize = undefined;
+    try t_.expectEqual(@as(usize, 2), try e.replaceAllInRange(gpa_t, pat, "<$2$1>", &spots, re, null));
+    try t_.expectEqualStrings("<1a> 22b <3c>", e.text());
+    try t_.expectEqual([2][2]usize{ .{ 0, 4 }, .{ 9, 13 } }, spots);
+    _ = try e.undo(gpa_t);
+    try t_.expectEqualStrings("a1 22b c3", e.text());
+    try t_.expectError(error.InvalidPattern, e.findInRange(gpa_t, "(", 0, false, re, null));
+    try t_.expect(!e.find("(", 0, false, re));
+    try t_.expect(e.find("\\d\\d", 0, false, re));
+    try t_.expectEqual([2]usize{ 3, 5 }, e.sel());
+    try t_.expectEqual(@as(usize, 0), try e.replaceAll(gpa_t, "(", "x", &.{}, re));
+    try t_.expect(!try e.replaceOne(gpa_t, "(", "x", re));
+    try t_.expectEqual([2]usize{ 1, 3 }, try countMatchesInRange(gpa_t, e.text(), "\\d+", 3, re, null));
+    try t_.expectEqual([2]usize{ 1, 1 }, try countMatchesInRange(gpa_t, e.text(), "\\d+", 6, re, .{ 2, 6 }));
+    try t_.expectEqual([2]usize{ 1, 1 }, try countMatchesInRange(gpa_t, e.text(), "22", 6, .{}, .{ 2, 6 }));
+    try t_.expectEqual(@as(?Match, .{ .start = 3, .end = 5 }), try nextMatchWith(gpa_t, e.text(), "\\d+", 2, 9, re));
+    try t_.expectEqual(@as(?Match, .{ .start = 3, .end = 5 }), try nextMatchWith(gpa_t, e.text(), "22", 0, 9, .{}));
+    try t_.expectError(error.InvalidPattern, countMatchesInRange(gpa_t, e.text(), "[", 0, re, null));
+}
+
+test "smart case reads uppercase in any script, and regex escapes don't count" {
+    try t_.expect((SearchOpts{}).sensitive("Über"));
+    try t_.expect(!(SearchOpts{}).sensitive("über"));
+    try t_.expect(!(SearchOpts{ .regex = true }).sensitive("\\S+\\d"));
+    try t_.expect((SearchOpts{ .regex = true }).sensitive("\\SA"));
+    try t_.expect((SearchOpts{ .regex = true }).sensitive("Ä"));
+}
+
+test "literal search folds case beyond ASCII" {
+    const s = "Ünïcode ÜBER über";
+    try t_.expectEqual(@as(?usize, 10), searchWith(s, "über", 0, false, .{}));
+    try t_.expectEqual(@as(?usize, 16), searchWith(s, "über", 11, false, .{}));
+    try t_.expectEqual(@as(?usize, 16), searchWith(s, "über", 0, true, .{}));
+    try t_.expectEqual([2]usize{ 2, 2 }, countMatches(s, "über", s.len, .{}));
+    try t_.expectEqual([2]usize{ 0, 0 }, countMatches(s, "Über", s.len, .{}));
+    try t_.expectEqual([2]usize{ 2, 2 }, countMatches(s, "ÜBER", s.len, .{ .case_mode = .insensitive }));
+    try t_.expectEqual(@as(?usize, 0), searchWith(s, "ÜNÏ", 0, false, .{ .case_mode = .insensitive }));
+    try t_.expectEqual(@as(?usize, 16), searchWith(s, "über", 0, false, .{ .case_mode = .sensitive, .whole_word = true }));
+    try t_.expectEqual(@as(?usize, 2), nextMatch(s, "NÏ", 0, s.len, .{ .case_mode = .insensitive }));
+    var e = try Editor.init(gpa_t, s);
+    defer e.deinit(gpa_t);
+    try t_.expectEqual(@as(usize, 2), try e.replaceAll(gpa_t, "über", "x", &.{}, .{ .whole_word = true }));
+    try t_.expectEqualStrings("Ünïcode x x", e.text());
+}
+
+test "replace in selection stays inside the range and keeps it selected" {
+    var e = try Editor.init(gpa_t, "a a a a");
+    defer e.deinit(gpa_t);
+    var spots: [2][2]usize = undefined;
+    try t_.expectEqual(@as(usize, 2), try e.replaceAllInRange(gpa_t, "a", "bb", &spots, .{}, .{ 2, 5 }));
+    try t_.expectEqualStrings("a bb bb a", e.text());
+    try t_.expectEqual([2][2]usize{ .{ 2, 4 }, .{ 5, 7 } }, spots);
+    try t_.expectEqual([2]usize{ 2, 7 }, e.sel());
+    _ = try e.undo(gpa_t);
+    try t_.expectEqualStrings("a a a a", e.text());
+    try t_.expectEqual(@as(usize, 2), try e.replaceAllInRange(gpa_t, "a", "c", &.{}, .{ .regex = true }, .{ 0, 3 }));
+    try t_.expectEqualStrings("c c a a", e.text());
+    try t_.expectEqual([2]usize{ 0, 3 }, e.sel());
+    try t_.expect(try e.findInRange(gpa_t, "a", 0, false, .{}, .{ 3, 7 }));
+    try t_.expectEqual([2]usize{ 4, 5 }, e.sel());
+    try t_.expect(!try e.findInRange(gpa_t, "a", 0, false, .{}, .{ 0, 3 }));
+    try t_.expectEqual(@as(usize, 0), try e.replaceAllInRange(gpa_t, "a", "c", &.{}, .{}, .{ 0, 3 }));
+}
+
+test "several carets type, delete and undo as one step each" {
+    var e = try Editor.init(gpa_t, "ab\nab\nab");
+    defer e.deinit(gpa_t);
+    e.select(0, 0);
+    try e.addCaret(gpa_t, 3, 3);
+    try e.addCaret(gpa_t, 6, 6);
+    try e.addCaret(gpa_t, 6, 6);
+    try t_.expectEqual(@as(usize, 3), e.caretCount());
+    try e.insert(gpa_t, "x");
+    try t_.expectEqualStrings("xab\nxab\nxab", e.text());
+    try t_.expectEqual(Caret{ .anchor = 1, .cur = 1 }, e.caretAt(0));
+    try t_.expectEqual(Caret{ .anchor = 5, .cur = 5 }, e.caretAt(1));
+    try t_.expectEqual(Caret{ .anchor = 9, .cur = 9 }, e.caretAt(2));
+    try e.insert(gpa_t, "y");
+    try e.deleteBack(gpa_t, .char);
+    try t_.expectEqualStrings("xab\nxab\nxab", e.text());
+    try e.deleteForward(gpa_t, .char);
+    try t_.expectEqualStrings("xb\nxb\nxb", e.text());
+    try e.newline(gpa_t);
+    try t_.expectEqualStrings("x\nb\nx\nb\nx\nb", e.text());
+    _ = try e.undo(gpa_t);
+    try t_.expect(!e.hasMulti());
+    try t_.expectEqualStrings("xb\nxb\nxb", e.text());
+    _ = try e.undo(gpa_t);
+    _ = try e.undo(gpa_t);
+    try t_.expectEqualStrings("xyab\nxyab\nxyab", e.text());
+    _ = try e.undo(gpa_t);
+    try t_.expectEqual(@as(?[2]usize, .{ 0, 6 }), try e.undo(gpa_t));
+    try t_.expectEqualStrings("ab\nab\nab", e.text());
+    try t_.expectEqual(@as(?[2]usize, .{ 0, 9 }), try e.redo(gpa_t));
+    try t_.expectEqualStrings("xab\nxab\nxab", e.text());
+}
+
+test "carets that meet merge, and select drops the others" {
+    var e = try Editor.init(gpa_t, "abc\nabc");
+    defer e.deinit(gpa_t);
+    e.moveTo(1, false);
+    try e.addCaret(gpa_t, 5, 5);
+    e.move(.right, false);
+    try t_.expectEqual(@as(usize, 2), e.cur);
+    try t_.expectEqual(@as(usize, 6), e.caretAt(1).cur);
+    e.move(.left, true);
+    try t_.expectEqual(Caret{ .anchor = 2, .cur = 1 }, e.caretAt(0));
+    try t_.expectEqual(Caret{ .anchor = 6, .cur = 5 }, e.caretAt(1));
+    try e.deleteSelection(gpa_t);
+    try t_.expectEqualStrings("ac\nac", e.text());
+    e.move(.top, false);
+    try t_.expectEqual(@as(usize, 1), e.caretCount());
+    try e.addCaret(gpa_t, 0, 4);
+    try t_.expectEqual(@as(usize, 1), e.caretCount());
+    try t_.expectEqual([2]usize{ 0, 4 }, e.sel());
+    try e.addCaret(gpa_t, 5, 5);
+    e.select(1, 1);
+    try t_.expect(!e.hasMulti());
+}
+
+test "vertical motion keeps each caret's column" {
+    var e = try Editor.init(gpa_t, "abcd\nab\nabcd");
+    defer e.deinit(gpa_t);
+    e.moveTo(3, false);
+    e.moveVert(1, false);
+    try t_.expectEqual(@as(usize, 7), e.cur);
+    e.moveVert(1, false);
+    try t_.expectEqual(@as(usize, 11), e.cur);
+    e.moveTo(1, false);
+    try e.addCaret(gpa_t, 6, 6);
+    e.moveVert(1, false);
+    try t_.expectEqual(@as(usize, 6), e.cur);
+    try t_.expectEqual(@as(usize, 9), e.caretAt(1).cur);
+    e.moveVert(-5, true);
+    try t_.expectEqual(@as(usize, 1), e.caretCount());
+    try t_.expectEqual(@as(usize, 0), e.cur);
+}
+
+test "pasting one line per caret spreads them in document order" {
+    var e = try Editor.init(gpa_t, "a\nb\nc");
+    defer e.deinit(gpa_t);
+    e.select(3, 3);
+    try e.addCaret(gpa_t, 1, 1);
+    try e.addCaret(gpa_t, 5, 5);
+    try e.paste(gpa_t, "1\r\n2\r\n3\r\n");
+    try t_.expectEqualStrings("a1\nb2\nc3", e.text());
+    try e.paste(gpa_t, "z");
+    try t_.expectEqualStrings("a1z\nb2z\nc3z", e.text());
+    try e.paste(gpa_t, "p\nq");
+    try t_.expectEqualStrings("a1zp\nq\nb2zp\nq\nc3zp\nq", e.text());
+    _ = try e.undo(gpa_t);
+    try t_.expectEqualStrings("a1z\nb2z\nc3z", e.text());
+}
+
+test "column selection puts a caret on every line" {
+    var e = try Editor.init(gpa_t, "abcd\nabcd\nab");
+    defer e.deinit(gpa_t);
+    try e.setColumnSelection(gpa_t, 0, 1, 2, 3);
+    try t_.expectEqual(@as(usize, 3), e.caretCount());
+    try t_.expectEqual([2]usize{ 11, 12 }, e.sel());
+    try t_.expectEqual(Caret{ .anchor = 1, .cur = 3, .want = 3 }, e.caretAt(1));
+    try e.deleteSelection(gpa_t);
+    try t_.expectEqualStrings("ad\nad\na", e.text());
+    try e.insert(gpa_t, "X");
+    try t_.expectEqualStrings("aXd\naXd\naX", e.text());
+    try e.setColumnSelection(gpa_t, 2, 0, 0, 0);
+    try t_.expectEqual(@as(usize, 0), e.cur);
+    try e.insert(gpa_t, "-");
+    try t_.expectEqualStrings("-aXd\n-aXd\n-aX", e.text());
+}
+
+test "next occurrence adds carets until every match has one" {
+    var e = try Editor.init(gpa_t, "foo bar foo foo");
+    defer e.deinit(gpa_t);
+    e.moveTo(1, false);
+    try t_.expect(try e.addNextOccurrence(gpa_t));
+    try t_.expectEqual([2]usize{ 0, 3 }, e.sel());
+    try t_.expectEqual(@as(usize, 1), e.caretCount());
+    try t_.expect(try e.addNextOccurrence(gpa_t));
+    try t_.expect(try e.addNextOccurrence(gpa_t));
+    try t_.expectEqual(@as(usize, 3), e.caretCount());
+    try t_.expect(!try e.addNextOccurrence(gpa_t));
+    try e.insert(gpa_t, "x");
+    try t_.expectEqualStrings("x bar x x", e.text());
+
+    var all = try Editor.init(gpa_t, "foo bar foo foo");
+    defer all.deinit(gpa_t);
+    all.moveTo(9, false);
+    try t_.expectEqual(@as(usize, 3), try all.selectAllOccurrences(gpa_t));
+    try t_.expectEqual([2]usize{ 8, 11 }, all.sel());
+    try t_.expect(try all.transformCase(gpa_t, .upper));
+    try t_.expectEqualStrings("FOO bar FOO FOO", all.text());
+    var none = try Editor.init(gpa_t, "  ");
+    defer none.deinit(gpa_t);
+    try t_.expect(!try none.addNextOccurrence(gpa_t));
+}
+
+test "add caret line goes one line past the furthest caret" {
+    var e = try Editor.init(gpa_t, "abc\nabc\nabc");
+    defer e.deinit(gpa_t);
+    e.moveTo(1, false);
+    try t_.expect(!try e.addCaretLine(gpa_t, false));
+    try t_.expect(try e.addCaretLine(gpa_t, true));
+    try t_.expect(try e.addCaretLine(gpa_t, true));
+    try t_.expect(!try e.addCaretLine(gpa_t, true));
+    try e.insert(gpa_t, "-");
+    try t_.expectEqualStrings("a-bc\na-bc\na-bc", e.text());
+}
+
+test "several carets pair, indent, outdent and comment" {
+    var e = try Editor.init(gpa_t, "a\nb");
+    defer e.deinit(gpa_t);
+    e.moveTo(1, false);
+    try e.addCaret(gpa_t, 3, 3);
+    try e.typePaired(gpa_t, "(");
+    try t_.expectEqualStrings("a()\nb()", e.text());
+    try t_.expectEqual(@as(usize, 2), e.cur);
+    try t_.expectEqual(@as(usize, 6), e.caretAt(1).cur);
+    try e.typePaired(gpa_t, ")");
+    try t_.expectEqualStrings("a()\nb()", e.text());
+    try t_.expectEqual(@as(usize, 3), e.cur);
+    e.move(.left, false);
+    try t_.expect(try e.deletePair(gpa_t));
+    try t_.expectEqualStrings("a\nb", e.text());
+    e.move(.line_start, false);
+    try e.tab(gpa_t);
+    try t_.expectEqualStrings("    a\n    b", e.text());
+    try e.outdent(gpa_t);
+    try t_.expectEqualStrings("a\nb", e.text());
+    try t_.expectEqual(@as(usize, 0), e.cur);
+    try t_.expectEqual(@as(usize, 2), e.caretAt(1).cur);
+    try e.toggleComment(gpa_t, "//");
+    try t_.expectEqualStrings("// a\n// b", e.text());
+    _ = try e.undo(gpa_t);
+    try t_.expectEqualStrings("a\nb", e.text());
+}
+
+test "indent detection tells two, four and tab indents apart" {
+    const Case = struct { src: []const u8, marks: IndentMarks, indent: []const u8, tw: u8 };
+    for ([_]Case{
+        .{ .src = "a\n  b\n    c\n  d\n", .marks = .{ .spaces = 2 }, .indent = "  ", .tw = 2 },
+        .{ .src = "def f():\n  if x:\n    y\nz\n", .marks = .{ .spaces = 2 }, .indent = "  ", .tw = 2 },
+        .{ .src = "a\n    b\n        c\n    d\n", .marks = .{ .spaces = 4 }, .indent = "    ", .tw = 4 },
+        .{ .src = "a {\n\tb\n\t\tc\n  d\n", .marks = .{ .tab = true }, .indent = "\t", .tw = 4 },
+        .{ .src = "a\nb\n", .marks = .{}, .indent = "    ", .tw = 4 },
+    }) |c| {
+        var e = try Editor.init(gpa_t, c.src);
+        defer e.deinit(gpa_t);
+        try t_.expectEqual(c.marks, indentMarks(e.buf));
+        try t_.expectEqualStrings(c.indent, e.indent);
+        try t_.expectEqual(c.tw, e.tab_width);
+        try t_.expectEqual(c.marks.tab or c.marks.spaces != null, e.detected_indent);
+    }
+    var e = try Editor.init(gpa_t, "a\n  b");
+    defer e.deinit(gpa_t);
+    e.moveTo(5, false);
+    try e.newline(gpa_t);
+    try e.tab(gpa_t);
+    try t_.expectEqualStrings("a\n  b\n    ", e.text());
+    e.setIndent(true, 8);
+    try t_.expectEqualStrings("\t", e.indent);
+    try t_.expectEqual(@as(u8, 8), e.tab_width);
+}
+
+test "indent and line ending conversion are one undo step each" {
+    var e = try Editor.init(gpa_t, "a\n    b\n        c");
+    defer e.deinit(gpa_t);
+    e.moveTo(16, false);
+    try t_.expect(try e.convertIndent(gpa_t, true, 4));
+    try t_.expectEqualStrings("a\n\tb\n\t\tc", e.text());
+    try t_.expectEqual(@as(usize, 7), e.cur);
+    try t_.expectEqualStrings("\t", e.indent);
+    try t_.expect(!try e.convertIndent(gpa_t, true, 4));
+    try t_.expect(try e.convertIndent(gpa_t, false, 2));
+    try t_.expectEqualStrings("a\n  b\n    c", e.text());
+    try t_.expectEqualStrings("  ", e.indent);
+    try t_.expectEqual(@as(u8, 2), e.tab_width);
+    _ = try e.undo(gpa_t);
+    try t_.expectEqualStrings("a\n\tb\n\t\tc", e.text());
+    _ = try e.undo(gpa_t);
+    try t_.expectEqualStrings("a\n    b\n        c", e.text());
+
+    var l = try Editor.init(gpa_t, "a\nb\r\nc");
+    defer l.deinit(gpa_t);
+    l.moveTo(1, false);
+    try t_.expect(try l.convertEol(gpa_t, true));
+    try t_.expectEqualStrings("a\r\nb\r\nc", l.text());
+    try t_.expectEqualStrings("\r\n", l.eol);
+    try t_.expectEqual(@as(usize, 1), l.cur);
+    try t_.expect(!try l.convertEol(gpa_t, true));
+    _ = try l.undo(gpa_t);
+    try t_.expectEqualStrings("a\nb\r\nc", l.text());
+    try t_.expect(try l.convertEol(gpa_t, false));
+    try t_.expectEqualStrings("a\nb\nc", l.text());
+    try t_.expectEqualStrings("\n", l.eol);
+}
+
+test "markdown return continues lists and quotes and ends empty items" {
+    const Case = struct { src: []const u8, want: []const u8, ok: bool };
+    for ([_]Case{
+        .{ .src = "- item", .want = "- item\n- ", .ok = true },
+        .{ .src = "  * a", .want = "  * a\n  * ", .ok = true },
+        .{ .src = "3. x", .want = "3. x\n4. ", .ok = true },
+        .{ .src = "9) x", .want = "9) x\n10) ", .ok = true },
+        .{ .src = "- [x] done", .want = "- [x] done\n- [ ] ", .ok = true },
+        .{ .src = "+ [ ] todo", .want = "+ [ ] todo\n+ [ ] ", .ok = true },
+        .{ .src = "> quote", .want = "> quote\n> ", .ok = true },
+        .{ .src = "> > deep", .want = "> > deep\n> > ", .ok = true },
+        .{ .src = "> - a", .want = "> - a\n> - ", .ok = true },
+        .{ .src = "- ", .want = "", .ok = true },
+        .{ .src = "- [ ] ", .want = "", .ok = true },
+        .{ .src = "> ", .want = "", .ok = true },
+        .{ .src = "plain", .want = "plain", .ok = false },
+        .{ .src = "-not a list", .want = "-not a list", .ok = false },
+    }) |c| {
+        var e = try Editor.init(gpa_t, c.src);
+        defer e.deinit(gpa_t);
+        e.moveTo(c.src.len, false);
+        try t_.expectEqual(c.ok, try e.markdownNewline(gpa_t));
+        try t_.expectEqualStrings(c.want, e.text());
+        try t_.expectEqual(c.want.len, e.cur);
+    }
+    var mid = try Editor.init(gpa_t, "- ab");
+    defer mid.deinit(gpa_t);
+    mid.moveTo(3, false);
+    try t_.expect(try mid.markdownNewline(gpa_t));
+    try t_.expectEqualStrings("- a\n- b", mid.text());
+    mid.moveTo(0, false);
+    try t_.expect(!try mid.markdownNewline(gpa_t));
+}
+
+test "markdown task toggle, wrap and link paste" {
+    var e = try Editor.init(gpa_t, "- [ ] a\n- [x] b\nc");
+    defer e.deinit(gpa_t);
+    e.select(0, 14);
+    try t_.expect(try e.toggleMarkdownTask(gpa_t));
+    try t_.expectEqualStrings("- [x] a\n- [ ] b\nc", e.text());
+    _ = try e.undo(gpa_t);
+    try t_.expectEqualStrings("- [ ] a\n- [x] b\nc", e.text());
+
+    var p = try Editor.init(gpa_t, "- a\n1. b\nc");
+    defer p.deinit(gpa_t);
+    p.selectAll();
+    try t_.expect(try p.toggleMarkdownTask(gpa_t));
+    try t_.expectEqualStrings("- [ ] a\n1. [ ] b\nc", p.text());
+    p.moveTo(10, false);
+    try t_.expect(try p.toggleMarkdownTask(gpa_t));
+    try t_.expectEqualStrings("- [ ] a\n1. [x] b\nc", p.text());
+
+    var w = try Editor.init(gpa_t, "foo bar");
+    defer w.deinit(gpa_t);
+    w.moveTo(1, false);
+    try t_.expect(try w.wrapSelection(gpa_t, "**", "**"));
+    try t_.expectEqualStrings("**foo** bar", w.text());
+    try t_.expectEqual([2]usize{ 2, 5 }, w.sel());
+    try t_.expect(try w.wrapSelection(gpa_t, "**", "**"));
+    try t_.expectEqualStrings("foo bar", w.text());
+    try t_.expectEqual([2]usize{ 0, 3 }, w.sel());
+    w.select(4, 7);
+    try t_.expect(try w.wrapSelection(gpa_t, "`", "`"));
+    try t_.expectEqualStrings("foo `bar`", w.text());
+    w.select(4, 9);
+    try t_.expect(try w.wrapSelection(gpa_t, "`", "`"));
+    try t_.expectEqualStrings("foo bar", w.text());
+    w.moveTo(1, false);
+    try w.addCaret(gpa_t, 5, 5);
+    try w.addCaret(gpa_t, 2, 2);
+    try t_.expect(try w.wrapSelection(gpa_t, "_", "_"));
+    try t_.expectEqualStrings("_foo_ _bar_", w.text());
+    _ = try w.undo(gpa_t);
+    try t_.expectEqualStrings("foo bar", w.text());
+
+    var l = try Editor.init(gpa_t, "see docs");
+    defer l.deinit(gpa_t);
+    try t_.expect(!try l.pasteMarkdownLink(gpa_t, "https://x.dev/a"));
+    l.select(4, 8);
+    try t_.expect(!try l.pasteMarkdownLink(gpa_t, "not a url"));
+    try t_.expect(!try l.pasteMarkdownLink(gpa_t, "https://a b"));
+    try t_.expect(!try l.pasteMarkdownLink(gpa_t, "https://"));
+    try t_.expect(try l.pasteMarkdownLink(gpa_t, "https://x.dev/a"));
+    try t_.expectEqualStrings("see [docs](https://x.dev/a)", l.text());
+    try t_.expectEqual(@as(usize, l.len()), l.cur);
+}
+
+test "bracket jump and expanding and shrinking the selection" {
+    var e = try Editor.init(gpa_t, "x\nf(a, \"bc\")\n");
+    defer e.deinit(gpa_t);
+    e.moveTo(3, false);
+    try t_.expect(e.jumpMatchingBracket());
+    try t_.expectEqual(@as(usize, 11), e.cur);
+    try t_.expect(e.jumpMatchingBracket());
+    try t_.expectEqual(@as(usize, 3), e.cur);
+    e.moveTo(0, false);
+    try t_.expect(!e.jumpMatchingBracket());
+    e.moveTo(9, false);
+    const steps = [_][2]usize{ .{ 8, 10 }, .{ 7, 11 }, .{ 4, 11 }, .{ 3, 12 }, .{ 2, 12 }, .{ 2, 13 }, .{ 0, 13 } };
+    for (steps) |s| {
+        try t_.expect(try e.expandSelection(gpa_t));
+        try t_.expectEqual(s, e.sel());
+    }
+    try t_.expect(!try e.expandSelection(gpa_t));
+    var i = steps.len - 1;
+    while (i > 0) {
+        i -= 1;
+        try t_.expect(e.shrinkSelection());
+        try t_.expectEqual(steps[i], e.sel());
+    }
+    try t_.expect(e.shrinkSelection());
+    try t_.expectEqual([2]usize{ 9, 9 }, e.sel());
+    try t_.expect(!e.shrinkSelection());
+    try t_.expect(try e.expandSelection(gpa_t));
+    e.select(1, 1);
+    try t_.expect(!e.shrinkSelection());
+}
+
+test "copy and cut take the whole line with nothing selected" {
+    var e = try Editor.init(gpa_t, "one\ntwo\nthree");
+    defer e.deinit(gpa_t);
+    e.moveTo(5, false);
+    const c = try e.copyText(gpa_t);
+    defer gpa_t.free(c.text);
+    try t_.expectEqualStrings("two\n", c.text);
+    try t_.expect(c.whole_line);
+    const x = try e.cutSelectionOrLine(gpa_t);
+    defer gpa_t.free(x.text);
+    try t_.expectEqualStrings("two\n", x.text);
+    try t_.expectEqualStrings("one\nthree", e.text());
+    try t_.expectEqual(@as(usize, 5), e.cur);
+    const last = try e.cutSelectionOrLine(gpa_t);
+    defer gpa_t.free(last.text);
+    try t_.expectEqualStrings("three\n", last.text);
+    try t_.expect(last.whole_line);
+    try t_.expectEqualStrings("one", e.text());
+    try e.pasteWholeLineAbove(gpa_t, last.text);
+    try t_.expectEqualStrings("three\none", e.text());
+    try t_.expectEqual(@as(usize, 7), e.cur);
+    try e.pasteWholeLineAbove(gpa_t, "x");
+    try t_.expectEqualStrings("three\nx\none", e.text());
+    e.select(0, 2);
+    const part = try e.copyText(gpa_t);
+    defer gpa_t.free(part.text);
+    try t_.expectEqualStrings("th", part.text);
+    try t_.expect(!part.whole_line);
+    const cut_part = try e.cutSelectionOrLine(gpa_t);
+    defer gpa_t.free(cut_part.text);
+    try t_.expectEqualStrings("ree\nx\none", e.text());
+
+    var m = try Editor.init(gpa_t, "one\ntwo\nsix");
+    defer m.deinit(gpa_t);
+    m.moveTo(1, false);
+    try m.addCaret(gpa_t, 4, 6);
+    const mc = try m.copyText(gpa_t);
+    defer gpa_t.free(mc.text);
+    try t_.expectEqualStrings("one\ntw", mc.text);
+    try t_.expect(!mc.whole_line);
+    const mx = try m.cutSelectionOrLine(gpa_t);
+    defer gpa_t.free(mx.text);
+    try t_.expectEqualStrings("o\nsix", m.text());
+}
+
+test "sort, dedupe and case transforms are one undo step each" {
+    var e = try Editor.init(gpa_t, "b\nA\nc\na\n");
+    defer e.deinit(gpa_t);
+    try t_.expect(try e.sortLines(gpa_t, .asc));
+    try t_.expectEqualStrings("A\na\nb\nc\n", e.text());
+    try t_.expect(!try e.sortLines(gpa_t, .asc));
+    try t_.expect(try e.sortLines(gpa_t, .desc));
+    try t_.expectEqualStrings("c\nb\na\nA\n", e.text());
+    _ = try e.undo(gpa_t);
+    try t_.expectEqualStrings("A\na\nb\nc\n", e.text());
+
+    var ci = try Editor.init(gpa_t, "b\na\r\nC\nA");
+    defer ci.deinit(gpa_t);
+    try t_.expect(try ci.sortLines(gpa_t, .asc_ci));
+    try t_.expectEqualStrings("a\nA\r\nb\nC", ci.text());
+
+    var n = try Editor.init(gpa_t, "10\n9\n-2\nx\n1.5\n1.25\n007");
+    defer n.deinit(gpa_t);
+    try t_.expect(try n.sortLines(gpa_t, .numeric));
+    try t_.expectEqualStrings("-2\n1.25\n1.5\n007\n9\n10\nx", n.text());
+
+    var s = try Editor.init(gpa_t, "c\nb\na\nz");
+    defer s.deinit(gpa_t);
+    s.select(0, 5);
+    try t_.expect(try s.sortLines(gpa_t, .asc));
+    try t_.expectEqualStrings("a\nb\nc\nz", s.text());
+    try t_.expectEqual([2]usize{ 0, 5 }, s.sel());
+
+    var d = try Editor.init(gpa_t, "a\nb\na\nc\nb\n");
+    defer d.deinit(gpa_t);
+    try t_.expectEqual(@as(usize, 2), try d.dedupeLines(gpa_t));
+    try t_.expectEqualStrings("a\nb\nc\n", d.text());
+    try t_.expectEqual(@as(usize, 0), try d.dedupeLines(gpa_t));
+    _ = try d.undo(gpa_t);
+    try t_.expectEqualStrings("a\nb\na\nc\nb\n", d.text());
+
+    var c = try Editor.init(gpa_t, "hello wörld αβγ");
+    defer c.deinit(gpa_t);
+    c.selectAll();
+    try t_.expect(try c.transformCase(gpa_t, .upper));
+    try t_.expectEqualStrings("HELLO WÖRLD ΑΒΓ", c.text());
+    try t_.expect(try c.transformCase(gpa_t, .lower));
+    try t_.expectEqualStrings("hello wörld αβγ", c.text());
+    try t_.expect(try c.transformCase(gpa_t, .title));
+    try t_.expectEqualStrings("Hello Wörld Αβγ", c.text());
+    try t_.expectEqual([2]usize{ 0, c.len() }, c.sel());
+    _ = try c.undo(gpa_t);
+    try t_.expectEqualStrings("hello wörld αβγ", c.text());
+    c.moveTo(9, false);
+    try t_.expect(try c.transformCase(gpa_t, .upper));
+    try t_.expectEqualStrings("hello WÖRLD αβγ", c.text());
+    try t_.expectEqual(@as(usize, 9), c.cur);
+    try t_.expect(!try c.transformCase(gpa_t, .upper));
+    c.moveTo(1, false);
+    try c.addCaret(gpa_t, 2, 2);
+    try c.addCaret(gpa_t, 15, 15);
+    try t_.expect(try c.transformCase(gpa_t, .title));
+    try t_.expectEqualStrings("Hello WÖRLD Αβγ", c.text());
+}
+
+test "a multi-caret edit that runs out of memory leaves the text as it was" {
+    var failures: usize = 0;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var e = try Editor.init(gpa_t, "ab\nab\nab\nab");
+        defer e.deinit(gpa_t);
+        e.moveTo(1, false);
+        for ([_]usize{ 4, 7, 10 }) |p| try e.addCaret(gpa_t, p, p);
+        var failing = t_.FailingAllocator.init(gpa_t, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        e.insert(failing.allocator(), "a long replacement that makes the buffer grow its gap") catch |err| {
+            try t_.expectEqual(error.OutOfMemory, err);
+            try t_.expectEqualStrings("ab\nab\nab\nab", e.text());
+            try t_.expectEqual(@as(usize, 0), e.buf.undos.items.len);
+            for (0..e.caretCount()) |i| try t_.expect(e.caretAt(i).cur <= e.len());
+            failures += 1;
+            continue;
+        };
+        try t_.expectEqual(@as(usize, 4), e.caretCount());
+        break;
+    }
+    try t_.expect(failures > 0);
+}
+
+test "editors sharing a buffer see each other's edits and keep their own carets" {
+    var a = try Editor.init(gpa_t, "alpha\nbeta\ngamma");
+    defer a.deinit(gpa_t);
+    var b = Editor.initShared(a.buf);
+    try t_.expect(a.isShared() and b.isShared());
+    b.select(11, 16);
+    a.select(6, 6);
+    try a.insert(gpa_t, "new ");
+    try t_.expectEqualStrings("alpha\nnew beta\ngamma", b.text());
+    a.follow();
+    b.follow();
+    try t_.expectEqual([2]usize{ 15, 20 }, b.sel());
+    try t_.expectEqual(@as(usize, 10), a.cur);
+    b.select(8, 12);
+    a.select(6, 14);
+    try a.deleteBack(gpa_t, .char);
+    b.follow();
+    try t_.expectEqual([2]usize{ 6, 6 }, b.sel());
+    try t_.expectEqual(@as(usize, 6), a.cur);
+    _ = try b.undo(gpa_t);
+    a.follow();
+    try t_.expectEqualStrings("alpha\nnew beta\ngamma", a.text());
+    try t_.expectEqual(@as(usize, 6), a.cur);
+    b.deinit(gpa_t);
+    try t_.expect(!a.isShared());
+}
+
+test "follow maps carets through a multi-caret edit without clamping early" {
+    var a = try Editor.init(gpa_t, "a1\nb1\nc1\nzzzz");
+    defer a.deinit(gpa_t);
+    var b = Editor.initShared(a.buf);
+    defer b.deinit(gpa_t);
+    a.select(13, 13);
+    b.select(2, 2);
+    try b.addCaret(gpa_t, 5, 5);
+    try b.addCaret(gpa_t, 8, 8);
+    try b.deleteBack(gpa_t, .char);
+    try t_.expectEqualStrings("a\nb\nc\nzzzz", b.text());
+    a.follow();
+    try t_.expectEqual(@as(usize, 10), a.cur);
+    try t_.expectEqual(@as(usize, 10), a.anchor);
+    // One undo restores all three bytes; the peer caret goes back to the end.
+    _ = try b.undo(gpa_t);
+    try t_.expectEqualStrings("a1\nb1\nc1\nzzzz", a.text());
+    a.follow();
+    try t_.expectEqual(@as(usize, 13), a.cur);
+}
+
+test "follow keeps a peer's carets on character starts after multi-byte inserts" {
+    var a = try Editor.init(gpa_t, "ab\ncd\nef");
+    defer a.deinit(gpa_t);
+    var b = Editor.initShared(a.buf);
+    defer b.deinit(gpa_t);
+    a.select(3, 3);
+    try a.addCaret(gpa_t, 4, 4);
+    try a.addCaret(gpa_t, 8, 8);
+    b.select(2, 2);
+    try b.addCaret(gpa_t, 5, 5);
+    try b.addCaret(gpa_t, 8, 8);
+    try b.insert(gpa_t, "\xc3\xa9");
+    try t_.expectEqualStrings("ab\xc3\xa9\ncd\xc3\xa9\nef\xc3\xa9", b.text());
+    a.follow();
+    try t_.expectEqual(@as(usize, 3), a.caretCount());
+    const want = [_]usize{ 5, 6, 12 };
+    for (want, 0..) |w, i| try t_.expectEqual(w, a.caretAt(i).cur);
+    _ = try b.undo(gpa_t);
+    a.follow();
+    try t_.expectEqualStrings("ab\ncd\nef", a.text());
+    const back = [_]usize{ 3, 4, 8 };
+    for (back, 0..) |w, i| try t_.expectEqual(w, a.caretAt(i).cur);
 }

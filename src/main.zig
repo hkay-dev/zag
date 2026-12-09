@@ -1,4 +1,4 @@
-//! Zag: a tiny native text editor. `zag [file or folder]...`
+//! Zag: a tiny native text editor. `zag [--wait] [file[:line[:col]] or folder or -]...`
 const std = @import("std");
 const objc = @import("objc.zig");
 const view = @import("view.zig");
@@ -33,22 +33,36 @@ fn app() Id {
 }
 
 fn didFinishLaunching(_: Id, _: Sel, _: Id) callconv(.c) void {
-    // The last session comes back first, so files opened from Finder or the
-    // terminal join it and the session saved on quit still holds it. It also
-    // brings back the saved folder when the terminal gave none. With neither,
-    // Zag opens without a folder: reading home would set off the Desktop and
-    // Documents prompts.
-    _ = view.restoreSession();
-    // `-Key value` pairs are AppKit defaults (like -AppleInterfaceStyle Dark), not files.
+    // `--wait` (`-w`) with files to wait for: Zag quits once their tabs
+    // close, for `EDITOR="zag --wait"`, and leaves the saved session alone.
+    var waits = false;
+    var named = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (a.len == 0) continue;
-        if (a[0] == '-') {
+        if (isWait(a)) {
+            waits = true;
+        } else if (a.len > 1 and a[0] == '-') {
             i += 1;
-        } else {
-            _ = view.openFile(a);
-        }
+        } else if (a.len > 0) named = true;
+    }
+    view.wait_mode = waits and named;
+    // The last session comes back first, so files opened from Finder or the
+    // terminal join it and the session saved on quit still holds it. Each
+    // window brings back its own folder; the front one takes the folder the
+    // terminal started in, if any. With neither, Zag opens without a
+    // folder: reading home would set off the Desktop and Documents prompts.
+    if (!view.wait_mode) _ = view.restoreSession();
+    // `-Key value` pairs are AppKit defaults (like -AppleInterfaceStyle Dark), not files.
+    i = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (a.len == 0 or isWait(a)) continue;
+        if (std.mem.eql(u8, a, "-")) {
+            _ = view.openStdin();
+        } else if (a[0] == '-') {
+            i += 1;
+        } else openArg(a);
     }
     launched = true;
     if (pending != null) {
@@ -59,8 +73,12 @@ fn didFinishLaunching(_: Id, _: Sel, _: Id) callconv(.c) void {
         }
         msg(void, requests, "release", .{});
     }
+    // `--wait` with no tab to wait for (only a folder, a file Zag couldn't
+    // open, a terminal on standard input) would hold the shell until a
+    // manual quit, so Zag quits now.
+    if (view.wait_mode and !view.hasWaited()) return view.quitSoon();
     if (view.count() == 0) _ = view.newDoc();
-    view.adoptDrafts();
+    if (!view.wait_mode) view.adoptDrafts();
     // Launched from a terminal there is no bundle and nothing brings the
     // window forward; from the bundle, Launch Services does it (or `open -g` doesn't).
     const bundle = msg(Id, objc.class("NSBundle"), "mainBundle", .{});
@@ -73,6 +91,49 @@ fn openList(application: Id, list: Id) void {
         if (!view.openFile(objc.utf8(msg(Id, list, "objectAtIndex:", .{i})))) ok = false;
     }
     msg(void, application, "replyToOpenOrPrint:", .{@as(usize, if (ok) 0 else 2)});
+}
+
+fn isWait(a: []const u8) bool {
+    return std.mem.eql(u8, a, "--wait") or std.mem.eql(u8, a, "-w");
+}
+
+/// A command-line file. One that isn't there but reads `file:line` or
+/// `file:line:col`, with `file` there or in a folder that is, opens `file`
+/// with the caret on that line and column.
+fn openArg(a: [:0]const u8) void {
+    if (!files.exists(a)) if (spotOf(a)) |s| {
+        var pb: [std.fs.max_path_bytes]u8 = undefined;
+        var db: [std.fs.max_path_bytes]u8 = undefined;
+        const base = std.fmt.bufPrintSentinel(&pb, "{s}", .{s.path}, 0) catch return;
+        const dir = std.fmt.bufPrintSentinel(&db, "{s}", .{std.fs.path.dirname(base) orelse "."}, 0) catch return;
+        if (files.exists(base) or files.isDir(dir)) {
+            _ = view.openArg(base, s.line, s.col);
+            return;
+        }
+    };
+    _ = view.openArg(a, null, 1);
+}
+
+const Spot = struct { path: []const u8, line: usize, col: usize };
+
+/// Splits `file:line` or `file:line:col` (positive numbers) off the end of `a`.
+fn spotOf(a: []const u8) ?Spot {
+    var path = a;
+    var nums: [2]usize = undefined;
+    var n: usize = 0;
+    while (n < nums.len) {
+        const colon = std.mem.lastIndexOfScalar(u8, path, ':') orelse break;
+        const digits = path[colon + 1 ..];
+        if (digits.len == 0 or digits.len > 9) break;
+        if (std.mem.findNone(u8, digits, "0123456789") != null) break;
+        const v = std.fmt.parseInt(usize, digits, 10) catch break;
+        if (v == 0) break;
+        nums[n] = v;
+        n += 1;
+        path = path[0..colon];
+    }
+    if (n == 0 or path.len == 0) return null;
+    return if (n == 1) .{ .path = path, .line = nums[0], .col = 1 } else .{ .path = path, .line = nums[1], .col = nums[0] };
 }
 
 fn openFiles(_: Id, _: Sel, application: Id, list: Id) callconv(.c) void {
@@ -169,8 +230,9 @@ pub fn main(init: std.process.Init.Minimal) void {
     // No window tabs, so ⌃Tab reaches Zag's own tabs.
     msg(void, objc.class("NSWindow"), "setAllowsAutomaticWindowTabbing:", .{false});
 
-    // From a terminal, quick open and the sidebar use the folder Zag started
-    // in. Finder starts apps in /, so there the session's folder is used.
+    // From a terminal, the front window's quick open and sidebar use the
+    // folder Zag started in. Finder starts apps in /, so there each session
+    // window's own folder is used.
     if (files.cwd(view.gpa)) |dir| {
         if (dir.len > 1) view.adoptRoot(dir) else view.gpa.free(dir);
     }

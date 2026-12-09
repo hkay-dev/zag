@@ -6,8 +6,11 @@ Zag is a text editor for Macs with Apple Silicon, written from scratch in Zig. Z
 
 ## What Zag does
 
-- Open files in tabs, and split a window side by side (`⌘D`) or top and bottom (`⇧⌘D`). Drag a tab to move it or to split it into its own card. Press `⌘\` to show the open folder in a sidebar.
+- Open files in tabs, and split a window side by side (`⌘D`) or top and bottom (`⇧⌘D`). Drag a tab to move it or to split it into its own card. Show one file in two cards at once with **View > Duplicate View in Split**. Press `⌘\` to show the open folder in a sidebar. Each window keeps its own folder, and open files and sidebar folders update when other apps change them.
 - Press `⌘P` to find a file in the open folder by typing part of its name, or `⌘K` to run any menu command from the keyboard.
+- Search with regular expressions, in a selection or across a folder (`⇧⌘F`), and jump to a function or heading with `⇧⌘O`.
+- Edit with multiple carets, smart Markdown lists, line transforms, code folding and a diff view. Click the status bar to change a file's language, indent or line endings.
+- Run `zag file.zig:42` to open at a line, `zag -` to read standard input, or set `EDITOR="zag --wait"`.
 - Press `⇧⌘M` to open a Markdown preview in a second window. The preview scrolls with the source and shows lists, code blocks, links and tables.
 - Turn on typewriter scrolling, focus dimming by line, sentence or paragraph, Zen Mode (`⌃⌘Z`) or Late-Night Focus (`⌃⌘N`) when you write prose.
 - Zag highlights syntax in 25 languages and file formats. [CHANGELOG.md](CHANGELOG.md) lists them.
@@ -65,14 +68,15 @@ CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./scripts/dmg.s
 | Focus card left / right | `⌥⌘←` / `⌥⌘→` |
 | Previous / next tab | `⇧⌘[` / `⇧⌘]` (or `⌃⇧⇥` / `⌃⇥`) |
 | Toggle sidebar | `⌘\` |
-| Find / Find and Replace | `⌘F` / `⌥⌘F` |
-| Go to Line | `⌘L` |
+| Find / Find and Replace / Find in Folder | `⌘F` / `⌥⌘F` / `⇧⌘F` |
+| Go to Line / Go to Symbol | `⌘L` / `⇧⌘O` |
 | Toggle Comment | `⌘/` |
 | Format JSON | `⌥⌘J` |
 | Soft Wrap | `⌥Z` |
 | Markdown Preview | `⇧⌘M` |
 | Zen Mode / Late-Night Focus | `⌃⌘Z` / `⌃⌘N` |
-| Font panel / Bigger / Smaller / Actual Size | `⇧⌘T` / `⌘=` / `⌘-` / `⌘0` |
+| Reopen closed tab | `⇧⌘T` |
+| Font panel / Bigger / Smaller / Actual Size | `⌥⌘T` / `⌘=` / `⌘-` / `⌘0` |
 | Settings (`config.toml`) | `⌘,` |
 
 ## Settings and themes

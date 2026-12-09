@@ -128,6 +128,11 @@ time.
 
 - From a terminal, `zag notes.txt` opens a file, and `zag .` opens a folder. A file that doesn't
   exist yet opens empty, its tab says **New**, and Zag creates the file when you save.
+- `zag file.zig:42` opens the file at line 42, and `zag file.zig:42:10` opens it at line 42,
+  column 10.
+- `zag -` reads standard input into a tab named `stdin`.
+- `zag --wait` (or `-w`) skips restoring and saving your session, and exits once the files you
+  passed close. Use it for `EDITOR="zag --wait"`.
 - **File > Open…** (⌘O) opens files or a folder.
 - Drag files or a folder from Finder over a window and the cards light up; drop them to open the
   files as tabs in the focused card. A folder becomes the sidebar's folder. You can also drop
@@ -159,7 +164,8 @@ at a time and scrolls through the best 32 matches.
 - Return opens the pick the usual way.
 - ⌘Return, or ⌘-click a row, opens it in a new tab of this card.
 - ⌥Return, or ⌥-click a row, opens it in a new card split off this one, or a new tab when the
-  card has no room to split.
+  card has no room to split. When the file is already open, the new card shows a live second view
+  of it (see Cards).
 - Escape closes the list.
 
 Quick open leaves out files and folders whose names start with a dot, unless **Show Hidden
@@ -199,15 +205,16 @@ text dissolves into the new tab's, and the tabs don't change width.
 - **File > Close Tab** (⌘W) closes the tab on show, asking first when it has unsaved changes. The
   tab to its right takes its place. Closing the last tab folds its card away, or closes the
   window when it's the only card.
-- **File > Reopen Closed Tab** opens the last file whose tab you closed, of the last 20, if it's
-  still on disk.
+- **File > Reopen Closed Tab** (⇧⌘T) opens the last file whose tab you closed, of the last 20, if
+  it's still on disk.
 - **File > Close Window** (⇧⌘W) closes the window and all its tabs.
 - Drag a tab along the row to move it. The tabs it passes slide out of its way, and it springs
   into its place when you let go. Pull it more than 8 points off the row to drag it to another
   card or a split (see Cards).
 - Right-click (or control-click) a tab, or a card's lone file name, for **Close Tab**, **Close
   Other Tabs**, **Close Tabs to the Left**, **Close Tabs to the Right**, **Duplicate Tab** (an
-  untitled copy of its text right after it), **Move to New Window**, **Split Right** and **Split
+  untitled copy of its text right after it), **Open in Split View** (a live second view of the
+  file in a new card, see Cards), **Move to New Window**, **Split Right** and **Split
   Down** (which move the tab into a new card beside or below), **Reveal in Finder** and **Copy
   Path**. The tab shows a faint tinted outline in the caret's color while the menu is open,
   fading in and out. Closing several tabs asks about each one with unsaved changes, and
@@ -232,6 +239,12 @@ others show a hollow caret and dim their header.
   card springs open beside or below it and takes the tab on show. A card with only one tab
   doesn't give it up, and the new card starts with quick open so you can pick a file for it.
   When the focused card has no room to split, ⌘D shakes it and the trackpad taps.
+- **View > Duplicate View in Split** opens a live second view of the file on show in a new card
+  beside or below. **Open in Split View** in a tab's menu, **Open in New Split** in the sidebar's
+  menu, and ⌥Return or ⌥-click in Quick Open do the same for a file that's already open. Both
+  views share one text: edits, saves, undo, language, indent and line endings stay in sync. The
+  caret and scroll are each view's own. Closing one view doesn't ask to save while another view
+  of the file stays open.
 - Click a card to focus it. **View > Next Card** (⌘]) and **Previous Card** (⌘[) step through
   them and go around at the ends. **Card Left**, **Card Right**, **Card Above** and **Card Below**
   (⌥⌘ and an arrow) move to the nearest card that way.
@@ -263,9 +276,11 @@ others show a hollow caret and dim their header.
 ## Sidebar
 
 The left side of each window lists the files of the sidebar's folder, folders first, in letter
-order with numbers compared as numbers, so `file2` comes before `file10`. The sidebar's folder
-is the one Zag started in from a terminal, or the one you opened last. Started from the Dock or
-Finder with no folder from last time, Zag shows no sidebar until you open a folder. The sidebar
+order with numbers compared as numbers, so `file2` comes before `file10`. Each window keeps its
+own open folder, sidebar and Quick Open list, and the session saves them per window. The
+sidebar's folder is the one Zag started in from a terminal, or the one you opened last in that
+window. Started from the Dock or Finder with no folder from last time, Zag shows no sidebar
+until you open a folder. The sidebar
 shows the Mac's own translucent sidebar material, and the cards' chrome lets a little of it show
 through. At the top, the folder's own name shows in bold with a small arrow. Files and folders
 whose names start with a dot don't show unless **Show Hidden Files** is on. Files have the Mac's
@@ -301,8 +316,9 @@ new one's.
   follows the mouse while its row dims. A file already open in the window moves there instead.
   Let go where it can't drop and the copy slides back to its row. Drag it out of the window to
   copy the file into Finder or another app.
-- Right-click (or control-click) a file for **Open in New Tab**, **Open in New Split** (beside the
-  focused card, or below it when there's no room beside), **Open in New Window**, **New File…**,
+- Right-click (or control-click) a file for **Open in New Tab**, **Open in New Split** (a card
+  beside the focused card, or below it when there's no room beside, showing a live second view
+  when the file is already open), **Open in New Window**, **New File…**,
   **New Folder…**, **Rename…**, **Duplicate**, **Move to Trash**, **Reveal in Finder**, **Copy
   Path**, **Copy Relative Path**, **Collapse All** and **Show Hidden Files**. For a folder the
   first three are greyed out, and a right-click on empty space in the list acts on the open folder.
@@ -339,13 +355,14 @@ row.
   typing starts a new name.
 - Escape, or a click in a card, gives the keys back to the card.
 
-Zag reads the disk again when you come back to it, so new and deleted files show up in the
-sidebar.
+Zag keeps the sidebar current without you switching back to it. When another app adds, removes
+or renames files, the sidebar and its expanded folders update on their own.
 
 ## Pick up where you left off
 
 When you quit Zag with files open and later start it again, Zag reopens those files in the same
-windows, at the same sizes and places, and brings back the folder you had open. Each window
+windows, at the same sizes and places, and brings back each window's own folder, sidebar and
+Quick Open list. Each window
 comes back with its cards in the same places and sizes, each with its tabs in order and the same
 tab on show. A file that's gone drops out of its card, and a note says which one didn't reopen.
 Starting Zag with a file, like `zag notes.txt` or a double-click in Finder, opens that file on
@@ -395,6 +412,10 @@ keys, ⌥⌫ to delete a word, and the Control-key shortcuts (⌃A, ⌃E, ⌃K a
 - Undo, redo, Replace All and every paste flash the text they changed. The flash fades out, and
   your next keypress clears it. Cutting text flashes a bar where the text was.
 - Zag saves a file with Windows line endings with Windows line endings.
+- Copy (⌘C) and Cut (⌘X) with nothing selected take the whole current line. Paste (⌘V) then puts
+  that line above the caret's line.
+- Zag reads a `.editorconfig` file for a file's indent style and size, and detects 2-space
+  indents in files that use them.
 
 ### Line commands
 
@@ -419,6 +440,63 @@ deletes both. With text selected, typing an opening one wraps the selection. A `
 letter types a single apostrophe, so "don't" types normally.
 
 **View > Auto-Close Brackets** turns this off and on. The checkmark shows when it's on.
+
+### Multiple carets
+
+- ⌥-click adds a caret, or removes one that's there. ⌥-drag selects a column.
+- **Edit > Add Next Occurrence** (⌃⌘G) adds a caret at the next match of the selected text, or the
+  word at the caret.
+- **Select All Occurrences** (⌃⇧⌘G) selects every match at once.
+- **Add Caret Above** (⌥⌃↑) and **Add Caret Below** (⌥⌃↓) add a caret in the line above or below.
+- Escape collapses the extra carets.
+
+Typing, deleting and pasting act at every caret. The status bar shows how many carets there are.
+
+### Select and jump
+
+- **Edit > Jump to Matching Bracket** (⌃M) moves the caret to the bracket that pairs with the one
+  next to it.
+- **Expand Selection** (⌃⇧→) grows the selection to the next larger piece of text around it, and
+  **Shrink Selection** (⌃⇧←) steps back.
+
+### Markdown editing
+
+In a Markdown file, Return on a bullet, numbered, task or blockquote line starts the next item,
+and Return on an empty item clears it. Pasting a URL over selected text makes `[text](url)`.
+**Edit > Markdown** adds:
+
+- **Bold** (⌘B) and **Italic** (⌘I) wrap the selection in `**` and `*`.
+- **Inline Code** (⌘E) wraps it in backticks.
+- **Toggle Task** (⌘↩) turns the line's `[ ]` into `[x]` and back.
+
+### Transform
+
+**Edit > Transform** changes the selected text, or the whole file when nothing's selected:
+
+- **Sort Lines Ascending**, **Sort Lines Descending**, **Sort Lines (Ignore Case)** and **Sort
+  Lines Numeric**.
+- **Remove Duplicate Lines**.
+- **Uppercase**, **Lowercase** and **Title Case**.
+
+## Folding
+
+**View > Folding** hides a block of code or a Markdown section under its first line:
+
+- **Toggle Fold** (⌃⌥F) folds or unfolds the block at the caret.
+- **Fold** (⌃⌥[) folds it and **Unfold** (⌃⌥]) opens it.
+- **Fold All** and **Unfold All** do every block in the file.
+
+Each foldable line shows a chevron in the gutter that you can click. A folded block shows a
+`… N lines` pill at the end of its first line.
+
+## Compare
+
+Compare colors the added, removed and modified lines between two texts:
+
+- **Edit > Compare with Clipboard** compares the file on show with the text on the clipboard.
+- **View > Compare with Other Card** compares it with the file in the other card.
+- **Next Change** (⌃⌘↓) and **Previous Change** (⌃⌘↑) jump between changes.
+- **Clear Comparison** removes the colors.
 
 ## Soft wrap
 
@@ -500,6 +578,10 @@ selection, a language, an indent or a line ending, the old line crossfades to th
 that isn't the focused one shows its own, a little dimmer. The prompt line covers the strip while
 it's open, and Zen Mode hides it.
 
+Click the language, the indent or the line endings in the strip to change them: the language
+opens the list of languages, the indent lets you pick spaces or tabs and a size, and "LF" or
+"CRLF" converts the file's line endings.
+
 ## Find and replace
 
 1. Press ⌘F. The prompt starts with the selected text when it's on one line, or else the word at
@@ -509,13 +591,17 @@ it's open, and Zen Mode hides it.
    matches, the words shake and the count turns the caret's color.
 3. Press Return for the next match, ⇧Return for the previous one, and Escape to close the prompt.
 
-Searching ignores case unless you type a capital letter. Two pills at the right end of the
+Searching ignores case unless you type a capital letter. Four pills at the right end of the
 prompt line change that for every search, and Zag remembers them from one find to the next:
 
 - **Aa** (⌥⌘C) matches case exactly.
 - **\b** (⌥⌘W) matches whole words only.
+- `.*` (⌥⌘R) reads what you type as a regular expression, with Unicode case folding. In
+  replace, `$1` and `$2` stand for the groups you matched.
+- **sel** (⌥⌘E) finds and replaces only inside the selection. It turns on by itself when you
+  select several lines.
 
-Click a pill or press its keys to turn it on or off; hover it for its name and keys.
+Click a pill or press its keys to turn it on or off. Hover it for its name and keys.
 
 The match you're on is a bright yellow pill that pops when you jump to it, and the other matches
 are softer, rounded pills. When the prompt opens on text you'd selected, the other matches fade in
@@ -537,7 +623,8 @@ and lists its keys while there's room.
 - ⌥Return replaces every match in the file and closes the prompt. A note says how many it
   replaced, and one ⌘Z puts them all back.
 
-The replacement goes in exactly as typed.
+The replacement goes in exactly as typed, except that `$1` and `$2` fill in groups with the `.*`
+pill on.
 
 ### Typing in the prompt
 
@@ -562,13 +649,27 @@ Lines and columns count from 1 and stop at the ends of the file and the line. Pr
 jump: the line flashes and Zag scrolls it into view. If Zag can't read what you typed, the prompt
 shakes and doesn't close.
 
+## Go to symbol
+
+**Edit > Go to Symbol…** (⇧⌘O) lists the functions, types, sections, keys and Markdown headings in
+the file. Type a few letters to filter the list, pick a row and press Return to jump there.
+
+## Find in folder
+
+**Edit > Find in Folder…** (⇧⌘F) searches the text of every file in the window's folder, or the
+folder of the file on show when no folder is open. The bottom panel lists each match with its
+file, its line and a preview with the match highlighted. Return opens the picked match, ⌘Return
+opens it in a new tab and ⌥Return opens it in a split.
+
 ## Changes from other apps
 
-When another app changes a file that's open in Zag, Zag notices the next time you come back to it:
+When another app changes a file that's open in Zag, Zag notices at once, without you switching
+back to it:
 
-- If you haven't changed the file in Zag, Zag reloads it and a note says "reloaded". The caret
-  doesn't move, and ⌘Z brings back the text from before the reload.
-- If you have unsaved changes, Zag asks what to do and says which lines differ. **Keep Mine**
+- If you haven't changed the file in Zag, Zag reloads it quietly and a note says "reloaded". The
+  caret doesn't move, and ⌘Z brings back the text from before the reload.
+- If you have unsaved changes, Zag waits until you switch back to Zag, then asks what to do and
+  says which lines differ. **Keep Mine**
   leaves your text alone, **Reload** takes the other app's version, and **Show Changes** opens
   the version on disk as an untitled tab in a card beside yours, so you can compare.
 - If the file was deleted, a note says "deleted on disk" and Zag turns the text into unsaved
@@ -657,7 +758,7 @@ gray text, and follows the setting the moment you change it.
 
 ## Font and text size
 
-- **View > Font…** (⇧⌘T) opens the Mac's Font panel. Pick any font; monospaced ones look best.
+- **View > Font…** (⌥⌘T) opens the Mac's Font panel. Pick any font; monospaced ones look best.
 - **View > Bigger** (⌘= or ⌘+) and **Smaller** (⌘-) change the text size in every window, from 8
   to 40 points, and **Actual Size** (⌘0) puts it back to 14. A note shows the new size, like
   "15 pt", and at either end the note says so and the trackpad taps.

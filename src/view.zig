@@ -9,11 +9,15 @@ const editor = @import("editor.zig");
 const buffer = @import("buffer.zig");
 const syntax = @import("syntax.zig");
 const finder = @import("finder.zig");
+const symbols = @import("symbols.zig");
 const files = @import("files.zig");
 const settings = @import("settings.zig");
 const tree_mod = @import("tree.zig");
 const preview = @import("preview.zig");
 const access = @import("access.zig");
+const editorconfig = @import("editorconfig.zig");
+const fold = @import("fold.zig");
+const diff = @import("diff.zig");
 const Editor = editor.Editor;
 const Id = objc.Id;
 const Sel = objc.Sel;
@@ -22,65 +26,67 @@ const Point = objc.Point;
 const msg = objc.msg;
 
 pub const gpa = std.heap.c_allocator;
-/// The folder quick open lists and the sidebar shows. Owned by gpa.
-pub var root: ?[]const u8 = null;
-/// The sidebar's rows, shared by every window.
-var tree: tree_mod.Tree = .init(gpa);
+/// The folder Zag started in from a terminal, kept until a window exists:
+/// the first window made takes it. Owned by gpa.
+var startup_root: ?[]const u8 = null;
 
-/// Adopts an owned folder path; its tree rows will be read before display.
+/// Keeps an owned folder path for the first window to show.
 pub fn adoptRoot(dir: []const u8) void {
-    folds = .{ .{}, .{} };
-    quick_gen +%= 1;
-    if (root) |r| gpa.free(r);
-    root = dir;
-    tree_stale = true;
+    if (startup_root) |r| gpa.free(r);
+    startup_root = dir;
 }
 
-/// Makes `dir` (owned by gpa) the folder, and shows it in the sidebar.
-pub fn setRoot(dir: []const u8) void {
-    adoptRoot(dir);
+/// Gives `w` the owned folder `dir`; its tree rows will be read before display.
+fn adoptWinRoot(w: *Win, dir: []const u8) void {
+    w.folds = .{ .{}, .{} };
+    w.quick_gen +%= 1;
+    if (w.root) |r| gpa.free(r);
+    w.root = dir;
+    w.tree_stale = true;
+}
+
+/// Makes `dir` (owned by gpa) `w`'s folder, and shows it in `w`'s sidebar.
+/// Other windows keep their own folders.
+pub fn setRoot(w: *Win, dir: []const u8) void {
+    adoptWinRoot(w, dir);
     noteRecentFolder(dir);
     // A quick open on show lists the new folder. Otherwise the old list stays
     // for a panel still sliding shut; the next ⌘P reads the folder again anyway.
-    for (docs.items) |d| if (d.mode == .open) {
-        rescanQuick(dir);
+    for (docs.items) |d| if (d.win == w and d.mode == .open) {
+        rescanQuick(w, dir);
         break;
     };
     // The header's folder is written relative to the open folder.
-    for (docs.items) |d| dropHead(d);
-    tree.closeAll(gpa);
-    for (wins.items) |w| {
-        w.side_y = 0;
-        w.side_t.snap(0);
-        w.side_cur = null;
-        // The sidebar crossfades from the old folder's rows to the new one's.
-        if (sideShown(w) and msg(bool, w.window, "isVisible", .{})) msg(void, msg(Id, w.view, "layer", .{}), "addAnimation:forKey:", .{ themeFade(), objc.str("root") });
-    }
-    dropSideLines();
-    rebuildTree();
-    for (wins.items) |w| msg(void, w.window, "invalidateCursorRectsForView:", .{w.view});
-    refreshAll();
+    for (docs.items) |d| if (d.win == w) dropHead(d);
+    w.tree.closeAll(gpa);
+    w.side_y = 0;
+    w.side_t.snap(0);
+    w.side_cur = null;
+    // The sidebar crossfades from the old folder's rows to the new one's.
+    if (sideShown(w) and msg(bool, w.window, "isVisible", .{})) msg(void, msg(Id, w.view, "layer", .{}), "addAnimation:forKey:", .{ themeFade(), objc.str("root") });
+    dropWinLines(w);
+    rebuildTree(w);
+    msg(void, w.window, "invalidateCursorRectsForView:", .{w.view});
+    refreshWin(w);
 }
-
-var quick_root: ?[:0]u8 = null;
-var quick_hidden: bool = false;
-var quick_gen: u64 = 0;
 
 extern fn dispatch_get_global_queue(identifier: isize, flags: usize) *anyopaque;
 extern fn dispatch_async_f(queue: *anyopaque, ctx: ?*anyopaque, work: *const fn (?*anyopaque) callconv(.c) void) void;
 
+/// A background scan for quick open in the window whose id is `win`.
 const QuickJob = struct {
     dir: [:0]u8,
     show_hidden: bool,
     gen: u64,
+    win: u64,
     files: ?finder.Files = null,
 };
 
-var quick_busy: bool = false;
-
-fn bgRescanQuick(dir: []const u8, show_hidden: bool) void {
-    if (quick_busy) return;
-    quick_gen +%= 1;
+fn bgRescanQuick(w: *Win, dir: []const u8, show_hidden: bool) void {
+    // A scan already running may have read the folder before this change:
+    // its list comes back stale and sets off a fresh scan.
+    w.quick_gen +%= 1;
+    if (w.quick_busy) return;
     const job = gpa.create(QuickJob) catch return;
     job.* = .{
         .dir = gpa.dupeSentinel(u8, dir, 0) catch {
@@ -88,9 +94,10 @@ fn bgRescanQuick(dir: []const u8, show_hidden: bool) void {
             return;
         },
         .show_hidden = show_hidden,
-        .gen = quick_gen,
+        .gen = w.quick_gen,
+        .win = w.id,
     };
-    quick_busy = true;
+    w.quick_busy = true;
     dispatch_async_f(dispatch_get_global_queue(0, 0), job, bgRescanWork);
 }
 
@@ -100,33 +107,39 @@ fn bgRescanWork(ctx: ?*anyopaque) callconv(.c) void {
     dispatch_async_f(&_dispatch_main_q, job, bgRescanDone);
 }
 
+/// A scan came back. A window closed meanwhile is looked up by id, not
+/// pointer, so its result is dropped without touching freed memory.
 fn bgRescanDone(ctx: ?*anyopaque) callconv(.c) void {
     const job: *QuickJob = @ptrCast(@alignCast(ctx orelse return));
-    quick_busy = false;
-    defer for (docs.items) |o| if (o.mode == .open and !o.closing) refresh(o);
     defer {
         gpa.free(job.dir);
         if (job.files) |*fl| fl.deinit();
         gpa.destroy(job);
     }
-    const qr = quick_root orelse return;
-    const r = root orelse return;
-    if (job.gen != quick_gen or !std.mem.eql(u8, qr, job.dir) or
+    const w = winById(job.win) orelse return;
+    w.quick_busy = false;
+    defer for (docs.items) |o| if (o.win == w and o.mode == .open and !o.closing) refresh(o);
+    const qr = w.quick_root orelse return;
+    const r = w.root orelse return;
+    if (job.gen != w.quick_gen or !std.mem.eql(u8, qr, job.dir) or
         !std.mem.eql(u8, r, job.dir) or conf.show_hidden != job.show_hidden)
     {
-        for (docs.items) |o| if (o.mode == .open and !o.closing) {
-            rescanQuick(r);
+        // Only the generation moved: the folder changed during the scan, so
+        // it runs again while the list on show stays.
+        const same = std.mem.eql(u8, qr, job.dir) and std.mem.eql(u8, r, job.dir) and conf.show_hidden == job.show_hidden;
+        for (docs.items) |o| if (o.win == w and o.mode == .open and !o.closing) {
+            if (same) bgRescanQuick(w, r, conf.show_hidden) else rescanQuick(w, r);
             break;
         };
         return;
     }
     const scanned = job.files orelse return;
     job.files = null;
-    var old_quick = quick;
+    var old_quick = w.quick;
     defer if (old_quick) |*oq| oq.deinit();
-    quick = scanned;
+    w.quick = scanned;
     for (docs.items) |o| {
-        if (o.mode != .open or o.closing) continue;
+        if (o.win != w or o.mode != .open or o.closing) continue;
         var saved: ?[]const u8 = null;
         if (old_quick) |*oq| {
             if (o.pick < o.npicks) {
@@ -136,7 +149,7 @@ fn bgRescanDone(ctx: ?*anyopaque) callconv(.c) void {
         }
         pickFiles(o, true);
         if (saved) |sp| {
-            const new_paths = quick.?.paths.items;
+            const new_paths = w.quick.?.paths.items;
             for (o.picks[0..o.npicks], 0..) |idx, k| {
                 if (idx < new_paths.len and std.mem.eql(u8, new_paths[idx], sp)) {
                     o.pick = k;
@@ -148,74 +161,72 @@ fn bgRescanDone(ctx: ?*anyopaque) callconv(.c) void {
     }
 }
 
-/// Replaces the requested listing; the worker publishes only its generation.
-fn rescanQuick(dir: []const u8) void {
-    quick_gen +%= 1;
-    if (quick) |*q| q.deinit();
-    quick = null;
-    if (quick_root) |r| gpa.free(r);
-    quick_root = gpa.dupeSentinel(u8, dir, 0) catch null;
-    quick_hidden = conf.show_hidden;
-    if (quick_root != null) bgRescanQuick(dir, conf.show_hidden);
-    for (docs.items) |o| if (o.mode == .open and !o.closing) {
+/// Replaces `w`'s requested listing; the worker publishes only its generation.
+fn rescanQuick(w: *Win, dir: []const u8) void {
+    w.quick_gen +%= 1;
+    if (w.quick) |*q| q.deinit();
+    w.quick = null;
+    if (w.quick_root) |r| gpa.free(r);
+    w.quick_root = gpa.dupeSentinel(u8, dir, 0) catch null;
+    w.quick_hidden = conf.show_hidden;
+    if (w.quick_root != null) bgRescanQuick(w, dir, conf.show_hidden);
+    for (docs.items) |o| if (o.win == w and o.mode == .open and !o.closing) {
         pickFiles(o, true);
         refresh(o);
     };
 }
 
-/// Reads the rows again. The row under each window's mouse and its keyboard
-/// cursor stay on the same files, wherever those rows move to.
-fn rebuildTree() void {
-    for (wins.items) |w| {
-        w.held_rows = .{ heldRel(w.hov.row, w.hov.gen), heldRel(w.side_cur, w.side_cur_gen) };
+/// Reads `w`'s rows again. The row under its mouse and its keyboard cursor
+/// stay on the same files, wherever those rows move to.
+fn rebuildTree(w: *Win) void {
+    w.held_rows = .{ heldRel(w, w.hov.row, w.hov.gen), heldRel(w, w.side_cur, w.side_cur_gen) };
+    rebuildRows(w);
+    const h = w.held_rows;
+    defer {
+        for (h) |r| if (r) |s| gpa.free(s);
+        w.held_rows = .{ null, null };
     }
-    rebuildRows();
-    for (wins.items) |w| {
-        const h = w.held_rows;
-        defer {
-            for (h) |r| if (r) |s| gpa.free(s);
-            w.held_rows = .{ null, null };
-        }
-        if (h[0]) |rel| if (tree.rowOf(rel)) |i| {
-            w.hov.row = i;
-            w.hov.last = i;
-            w.hov.gen = tree_gen;
-        };
-        if (h[1]) |rel| if (tree.rowOf(rel)) |i| {
-            w.side_cur = i;
-            w.kc.last = i;
-            w.side_cur_gen = tree_gen;
-        };
-    }
+    if (h[0]) |rel| if (w.tree.rowOf(rel)) |i| {
+        w.hov.row = i;
+        w.hov.last = i;
+        w.hov.gen = w.tree_gen;
+    };
+    if (h[1]) |rel| if (w.tree.rowOf(rel)) |i| {
+        w.side_cur = i;
+        w.kc.last = i;
+        w.side_cur_gen = w.tree_gen;
+    };
+    // The folders it read are the ones to watch.
+    noteWatches();
 }
 
-/// A copy of row `row`'s path while it's from the current tree.
-fn heldRel(row: ?usize, gen: u32) ?[]u8 {
+/// A copy of row `row`'s path while it's from `w`'s current tree.
+fn heldRel(w: *const Win, row: ?usize, gen: u32) ?[]u8 {
     const i = row orelse return null;
-    if (gen != tree_gen or i >= tree.rows.items.len) return null;
-    return gpa.dupe(u8, tree.rows.items[i].rel) catch null;
+    if (gen != w.tree_gen or i >= w.tree.rows.items.len) return null;
+    return gpa.dupe(u8, w.tree.rows.items[i].rel) catch null;
 }
 
-fn rebuildRows() void {
-    tree_stale = false;
-    const r = root orelse return;
+fn rebuildRows(w: *Win) void {
+    w.tree_stale = false;
+    const r = w.root orelse return;
     defer {
         const now = CACurrentMediaTime();
-        for (&folds) |*o| refindFold(o, now);
+        for (&w.folds) |*o| refindFold(w, o, now);
     }
     const Kept = struct { rel: []const u8, i: usize };
     var kept: std.ArrayList(Kept) = .empty;
     defer kept.deinit(gpa);
-    for (side_lines.items, 0..) |line, i| if (line.full != null) {
-        kept.append(gpa, .{ .rel = tree.rows.items[i].rel, .i = i }) catch {
-            dropSideLines();
-            return rebuildRows();
+    for (w.side_lines.items, 0..) |line, i| if (line.full != null) {
+        kept.append(gpa, .{ .rel = w.tree.rows.items[i].rel, .i = i }) catch {
+            dropWinLines(w);
+            return rebuildRows(w);
         };
     };
     if (kept.items.len == 0) {
-        tree.rebuild(gpa, r);
-        tree_gen +%= 1;
-        dropSideLines();
+        w.tree.rebuild(gpa, r);
+        w.tree_gen +%= 1;
+        dropWinLines(w);
         return;
     }
     std.sort.heap(Kept, kept.items, {}, struct {
@@ -224,23 +235,21 @@ fn rebuildRows() void {
         }
     }.lt);
     // `kept` borrows the old paths until every surviving line has moved.
-    var old_arena = tree.arena;
+    var old_arena = w.tree.arena;
     defer old_arena.deinit();
-    tree.arena = .init(gpa);
-    tree.rebuild(gpa, r);
-    tree_gen +%= 1;
-    var old_lines = side_lines;
-    side_lines = .empty;
+    w.tree.arena = .init(gpa);
+    w.tree.rebuild(gpa, r);
+    w.tree_gen +%= 1;
+    var old_lines = w.side_lines;
+    w.side_lines = .empty;
     defer {
         for (old_lines.items) |*line| freeSideLine(line);
         old_lines.deinit(gpa);
     }
-    for (wins.items) |w| {
-        for (&w.bold) |*b| freeSideLine(&b.line);
-    }
-    side_lines.resize(gpa, tree.rows.items.len) catch return;
-    @memset(side_lines.items, .{});
-    for (tree.rows.items, side_lines.items) |row, *line| {
+    for (&w.bold) |*b| freeSideLine(&b.line);
+    w.side_lines.resize(gpa, w.tree.rows.items.len) catch return;
+    @memset(w.side_lines.items, .{});
+    for (w.tree.rows.items, w.side_lines.items) |row, *line| {
         var lo: usize = 0;
         var hi = kept.items.len;
         while (lo < hi) {
@@ -259,29 +268,30 @@ fn rebuildRows() void {
     }
 }
 
-/// Counts tree rebuilds, so a window knows when to look up its selected row again.
-var tree_gen: u32 = 0;
-
 /// Session restore defers reading folders and redrawing until its end.
 var restoring = false;
-/// The rows no longer match the root or the set of open folders.
-var tree_stale = false;
 var modal = false;
 
-/// Quick open's file list, one for every card: each open reads it again.
-var quick: ?finder.Files = null;
-
-/// `p` relative to the folder, when it's inside it.
-fn relOf(p: []const u8) ?[]const u8 {
-    const r = root orelse return null;
+/// `p` relative to `w`'s folder, when it's inside it.
+fn relOf(w: *const Win, p: []const u8) ?[]const u8 {
+    const r = w.root orelse return null;
     if (!std.mem.startsWith(u8, p, r)) return null;
     const start = if (std.mem.eql(u8, r, "/")) 1 else r.len + 1;
     if (p.len <= start or p[start - 1] != '/') return null;
     return p[start..];
 }
 
-fn revealFile(rel: []const u8) void {
-    if (tree.reveal(gpa, rel) or (!tree_stale and !tree.has(rel))) tree_stale = true;
+fn revealFile(w: *Win, rel: []const u8) void {
+    if (w.tree.reveal(gpa, rel) or (!w.tree_stale and !w.tree.has(rel))) w.tree_stale = true;
+}
+
+/// Each window gets an id no later window reuses, so work that finishes
+/// after its window closed can tell.
+var next_win_id: u64 = 1;
+
+fn winById(id: u64) ?*Win {
+    for (wins.items) |w| if (w.id == id) return w;
+    return null;
 }
 
 fn refreshAll() void {
@@ -355,15 +365,15 @@ const side_radius = 7.0;
 /// The size of a file's icon in the sidebar.
 const side_icon = 16.0;
 
-/// The sidebar shows when there's a folder, it's turned on, and the window
-/// is wide enough to keep room for the text.
+/// The sidebar shows when the window has a folder, it's turned on, and the
+/// window is wide enough to keep room for the text.
 fn sideShown(w: *const Win) bool {
-    return sideShownAt(msg(Rect, w.view, "bounds", .{}).w);
+    return sideShownAt(w, msg(Rect, w.view, "bounds", .{}).w);
 }
 
 /// `sideShown` for a view width the caller already has.
-fn sideShownAt(width: f64) bool {
-    return !conf.zen and conf.sidebar and root != null and width >= side_w + text_room;
+fn sideShownAt(w: *const Win, width: f64) bool {
+    return !conf.zen and conf.sidebar and w.root != null and width >= side_w + text_room;
 }
 
 fn overSide(w: *const Win, p: Point) bool {
@@ -1126,8 +1136,13 @@ fn hits(a: Rect, b: Rect) bool {
 
 // ---- documents ----
 
-const Mode = enum { edit, find, line, open, replace, command };
-const Drag = enum { char, word, line };
+const Mode = enum { edit, find, line, open, replace, command, folder_find, symbol };
+/// What the prompt's list shows: quick open's or the palette's picks, Find
+/// in Folder's matches, or the file's symbols.
+const ListKind = enum { picks, folder, symbols };
+/// What a mouse drag in the text selects: characters, words, lines, or
+/// (after an ⌥-click) a column, with a caret on each line.
+const Drag = enum { char, word, line, column };
 
 fn copyTrunc(dst: []u8, src: []const u8) []const u8 {
     const n = editor.charStart(src, @min(dst.len, src.len));
@@ -1170,6 +1185,29 @@ const Page = struct {
     hand: bool = false,
     /// The `syntax.languages` entry picked by hand from View > Language.
     lang_i: ?u8 = null,
+    /// `.editorconfig`'s say on trimming trailing white space and on
+    /// ending with a newline when saving; null leaves each to the settings.
+    ec_trim_trailing: ?bool = null,
+    ec_final_newline: ?bool = null,
+    /// The buffer's `changes` this page's syntax states last caught up
+    /// with, and a line they must lex again from besides. A buffer shared
+    /// by several pages hands its record of changed lines to whichever
+    /// draws first, so the others go by its journal instead.
+    syn_seen: u64 = 0,
+    syn_from: usize = std.math.maxInt(usize),
+    /// The regions folded shut, and the buffer's `changes` and line count
+    /// they last caught up with (`syncFolds`).
+    folds: fold.Folds = .{},
+    fold_changes: u64 = 0,
+    fold_lines: usize = 0,
+    /// The page this one is compared with (0 for none), which side of the
+    /// comparison it is, the line marks for both sides, and the `changes`
+    /// of the old and new side's buffers they were worked out for.
+    diff_peer: u32 = 0,
+    diff_role: DiffRole = .none,
+    diff_res: ?diff.Result = null,
+    diff_ver_a: u64 = 0,
+    diff_ver_b: u64 = 0,
 
     fn name(p: *const Page) []const u8 {
         return if (p.path) |path| std.fs.path.basename(path) else if (p.title_len > 0) p.title[0..p.title_len] else if (p.num_len > 0) p.num_name[0..p.num_len] else "Untitled";
@@ -1204,23 +1242,35 @@ const Page = struct {
 
     /// An untitled file with text, which its tab marks with a faint draft dot.
     fn drafting(p: *const Page) bool {
-        return p.path == null and p.ed.text().len > 0;
+        return p.path == null and p.ed.len() > 0;
     }
 
-    /// Closing an untitled file also discards its draft.
+    /// Closing an untitled file also discards its draft. While another
+    /// view shows the same text, closing this one loses nothing.
     fn loses(p: *const Page) bool {
-        return if (p.path == null) p.ed.text().len > 0 else p.ed.buf.dirty();
+        return p.losesAlone() and !livePeer(p, .page);
+    }
+
+    /// `loses`, as if no other view showed the text.
+    fn losesAlone(p: *const Page) bool {
+        return if (p.path == null) p.ed.len() > 0 else p.ed.buf.dirty();
     }
 
     /// Releases page ownership; logical close already handled draft removal.
     fn deinit(p: *Page) void {
+        unwait(p.id);
+        if (p.ed.isShared()) leaveShared(p);
         p.ed.deinit(gpa);
         p.states.deinit(gpa);
         if (p.path) |s| gpa.free(s);
         if (p.draft) |s| gpa.free(s);
+        p.folds.deinit(gpa);
+        if (p.diff_res) |*r| r.deinit(gpa);
     }
 
 };
+
+const DiffRole = enum(u8) { none, old, new };
 
 pub const TabRef = struct { d: *Doc, j: usize };
 
@@ -1390,8 +1440,8 @@ const Doc = struct {
     /// cut with an ellipsis to the room.
     stat: Id = null,
     /// What `stat` was made for (caret, anchor, changes, doc, length, room,
-    /// and the language, indent and line endings).
-    stat_at: [7]u64 = @splat(std.math.maxInt(u64)),
+    /// the language, indent and line endings, and how many carets).
+    stat_at: [8]u64 = @splat(std.math.maxInt(u64)),
     stat_w: f64 = 0,
     /// The line `stat` replaced when what the strip says changed in kind
     /// (another tab, a selection, a language), fading out from `stat_t0`,
@@ -1400,10 +1450,18 @@ const Doc = struct {
     stat_old_w: f64 = 0,
     stat_t0: f64 = -1e9,
     stat_kind: u64 = 0,
-    /// Where "Ln, Col" starts in the pane (-1 while the strip is hidden) and
-    /// how wide it is: a click there opens Go to Line.
+    /// Where the strip starts in the pane (-1 while it's hidden), and where
+    /// its "Ln, Col", language, indent and line endings run along it, from
+    /// its start: a click on one opens Go to Line or a picker menu.
     stat_x: f64 = -1,
-    stat_ln_w: f64 = 0,
+    stat_ln_r: [2]f64 = .{ 0, 0 },
+    stat_lang_r: [2]f64 = .{ 0, 0 },
+    stat_ind_r: [2]f64 = .{ 0, 0 },
+    stat_eol_r: [2]f64 = .{ 0, 0 },
+    /// The strip's part under the mouse: 0 none, then 1 to 4 in that order.
+    stat_hov: u8 = 0,
+    /// The line whose fold chevron shows because the mouse is over its line number.
+    fold_hov: usize = std.math.maxInt(usize),
     /// Find has no matches, and when its words last shook for it.
     nomatch: bool = false,
     shake_t0: f64 = -1,
@@ -1440,6 +1498,20 @@ const Doc = struct {
     /// Soft wrap: the first screen row of each line, plus the total at the
     /// end, for rows `wraps_cols` cells wide.
     vfirst: std.ArrayList(u32) = .empty,
+    /// Soft wrap: how many screen rows each line takes, 0 for one to count
+    /// again, from `wraps_from` on. Counted for rows `wraps_cols` cells wide,
+    /// tab width `wraps_tw` and hanging indent `wraps_hang`, on page
+    /// `wraps_page`'s buffer `wraps_buf` as of its `wraps_seen` changes. Each
+    /// card keeps its own, so cards of different widths on one text don't
+    /// count every line again in turn.
+    wraps: std.ArrayList(u32) = .empty,
+    wraps_cols: usize = 0,
+    wraps_tw: usize = 0,
+    wraps_hang: bool = false,
+    wraps_page: u32 = 0,
+    wraps_buf: usize = 0,
+    wraps_seen: u64 = 0,
+    wraps_from: usize = std.math.maxInt(usize),
     mode: Mode = .edit,
     prompt: std.ArrayList(u8) = .empty,
     /// Find and replace: the replacement, and which field takes typing.
@@ -1464,14 +1536,26 @@ const Doc = struct {
     stepped: bool = false,
     /// When find last wrapped past the file's end or its start.
     wrap_t0: f64 = -1e9,
-    /// Find's match-case and whole-word pills: where each drew (x and
-    /// width, in the pane) and how lit it is.
-    tog_x: [2][2]f64 = @splat(.{ 0, 0 }),
-    tog_t: [2]Tween = @splat(.{ .dur = fade_time }),
+    /// Find's pills (match case, whole word, regular expression, in
+    /// selection): where each drew (x and width, in the pane) and how lit it is.
+    tog_x: [4][2]f64 = @splat(.{ 0, 0 }),
+    tog_t: [4]Tween = @splat(.{ .dur = fade_time }),
+    /// Find keeps to `find_range`, the selection it opened on or took with
+    /// ⌥⌘E, while `find_in_sel` is on. `find_bad_regex`: the query doesn't
+    /// compile as a regular expression.
+    find_in_sel: bool = false,
+    find_range: ?[2]usize = null,
+    find_bad_regex: bool = false,
     /// Find's ticks along the card's right edge: the screen row of each
     /// match, and what they were found for.
     ticks: std.ArrayList(u32) = .empty,
     ticks_key: u64 = 0,
+    /// Find's matches among the rows on show and what they were found for,
+    /// and whether the selection is a match of a regular expression, and for what.
+    vis_m: std.ArrayList([2]usize) = .empty,
+    vis_key: u64 = 0,
+    curm_key: u64 = 0,
+    curm_hit: bool = false,
     /// The find indicator: the current match's span as last drawn, the span
     /// it is fading out of and when that began, and a find jump just made.
     cur_m: ?[2]usize = null,
@@ -1502,8 +1586,26 @@ const Doc = struct {
     phov_t: Tween = .{ .dur = fade_time },
     /// The list shows menu commands (⌘K) rather than files.
     palette: bool = false,
+    list_kind: ListKind = .picks,
+    /// Find in Folder: the folder's file list, its scan or search still
+    /// running, the last search's matches and the list they index into, and
+    /// whether the folder couldn't be read.
+    folder_list: ?*FolderList = null,
+    folder_scan: ?*FolderScan = null,
+    folder_job: ?*FolderSearch = null,
+    folder_res: ?finder.SearchResult = null,
+    folder_res_list: ?*FolderList = null,
+    folder_failed: bool = false,
+    /// Jump to Symbol: the file's symbols with their names copied into
+    /// `sym_names`, and the ones the query picks, best first.
+    syms: std.ArrayList(symbols.Symbol) = .empty,
+    sym_picks: std.ArrayList(usize) = .empty,
+    sym_names: std.heap.ArenaAllocator = .init(gpa),
     drag: Drag = .char,
     drag_from: [2]usize = .{ 0, 0 },
+    /// A column drag has left the ⌥-clicked spot, so coming back to it
+    /// leaves one caret there.
+    drag_left: bool = false,
     /// Syntax kinds for the visible lines in `lex[0]`; `lex[1]` supplies
     /// unchanged lines when rebuilding for a changed visible interval or
     /// invalidation. Entries own offsets, not slices into growable buffers.
@@ -1557,6 +1659,8 @@ const Doc = struct {
     dissolve_scale: f64 = 0,
     wrap_ptr: usize = 0,
     wrap_len: usize = 0,
+    /// Where the buffer's gap was: moving it moves the lines' bytes.
+    wrap_gap: usize = 0,
     wrap_chg: u64 = std.math.maxInt(u64),
     wrap_cols: usize = 0,
     wrap_tw: usize = 0,
@@ -1579,12 +1683,18 @@ const Doc = struct {
         d.query.deinit(gpa);
         d.hist_draft.deinit(gpa);
         d.ticks.deinit(gpa);
+        d.vis_m.deinit(gpa);
+        folderReset(d);
+        d.syms.deinit(gpa);
+        d.sym_picks.deinit(gpa);
+        d.sym_names.deinit();
         dropSteps(&d.pundo);
         dropSteps(&d.predo);
         d.pundo.deinit(gpa);
         d.predo.deinit(gpa);
         for (&d.lex) |*x| x.deinit();
         d.vfirst.deinit(gpa);
+        d.wraps.deinit(gpa);
         d.wrap_segs.deinit(gpa);
         dropDissolve(d);
         if (d.dissolve_rep != null) msg(void, d.dissolve_rep, "release", .{});
@@ -1606,6 +1716,31 @@ const Win = struct {
     window: Id,
     view: Id,
     link: Id = null,
+    /// Never reused by a later window: see `winById`.
+    id: u64 = 0,
+    /// The folder its quick open lists and its sidebar shows. Owned by gpa.
+    root: ?[]const u8 = null,
+    /// The sidebar's rows.
+    tree: tree_mod.Tree = .init(gpa),
+    /// Counts tree rebuilds, so the window knows when to look up its selected row again.
+    tree_gen: u32 = 1,
+    /// The rows no longer match the folder or the set of open folders.
+    tree_stale: bool = false,
+    /// The sidebar's text: the folder's name, then one line per tree row.
+    side_head: SideLine = .{},
+    side_lines: std.ArrayList(SideLine) = .empty,
+    /// The folders folding now. Slot 0 is the latest click's; a folder still
+    /// opening or closing when another click comes moves to slot 1 and
+    /// finishes there, so a click never snaps the folder before it.
+    folds: [2]Fold = .{ .{}, .{} },
+    /// Quick open's file list for this window's folder, read again on each
+    /// open, the folder it was read from and with which hidden setting, and
+    /// the scan running in the background.
+    quick: ?finder.Files = null,
+    quick_root: ?[:0]u8 = null,
+    quick_hidden: bool = false,
+    quick_gen: u64 = 0,
+    quick_busy: bool = false,
     cards: *Node,
     /// The card that takes typing, the menu commands and sidebar clicks.
     focus: *Doc,
@@ -1625,7 +1760,7 @@ const Win = struct {
     cards_only: bool = false,
     /// How far the sidebar is scrolled.
     side_y: f64 = 0,
-    /// Temporary path ownership across a shared tree rebuild.
+    /// Temporary path ownership across a tree rebuild.
     held_rows: [2]?[]u8 = .{ null, null },
     /// The mouse went down outside the cards' text (the sidebar, the title
     /// band, a gap), so drags don't select text.
@@ -1743,6 +1878,24 @@ const Win = struct {
     /// The sidebar button's alpha: dimmed while the sidebar is on but the
     /// window is too narrow to show it.
     tog_dim: Tween = .{ .dur = fade_time, .from = 1, .to = 1 },
+
+    /// Frees its folder, rows, quick open list and lines. A scan still
+    /// running finds the window gone by its id.
+    fn deinit(w: *Win) void {
+        if (w.root) |r| gpa.free(r);
+        w.root = null;
+        w.tree.deinit(gpa);
+        w.side_head.clear();
+        for (w.side_lines.items) |*l| l.clear();
+        w.side_lines.deinit(gpa);
+        if (w.quick) |*q| q.deinit();
+        w.quick = null;
+        if (w.quick_root) |r| gpa.free(r);
+        w.quick_root = null;
+        for (&w.bold) |*b| b.line.clear();
+        if (w.toast_line) |l| objc.CFRelease(l);
+        w.toast_line = null;
+    }
 };
 
 /// A dragged tab's or file's copy after the mouse lets go: it slides into
@@ -1876,12 +2029,16 @@ fn pageLines(d: *const Doc) usize {
 
 /// Opens `path` (a file or a folder). A file shows in `into`, in a new tab
 /// right of the one on show, or else in a new window. A file that a card
-/// already holds comes forward there.
+/// already holds comes forward there. A folder becomes the folder of
+/// `into`'s window, else the key window's, else a new window's.
 pub fn open(path: []const u8, into: ?*Doc) bool {
     const abs = files.absolute(gpa, path) catch return false;
     if (files.isDir(abs)) {
-        setRoot(abs);
-        const d = into orelse keyDoc() orelse newDoc() orelse return false;
+        const d = into orelse keyDoc() orelse newDoc() orelse {
+            gpa.free(abs);
+            return false;
+        };
+        setRoot(d.win, abs);
         if (!sideShown(d.win)) startPrompt(d, .open);
         return true;
     }
@@ -1910,6 +2067,114 @@ pub fn open(path: []const u8, into: ?*Doc) bool {
 /// Opens into the key window's untouched card, else a new window.
 pub fn openFile(path: []const u8) bool {
     return open(path, blankDoc());
+}
+
+/// Set by `zag --wait`: Zag quits once every tab the command line opened
+/// has closed, and leaves the saved session alone.
+pub var wait_mode = false;
+/// The tabs `--wait` waits for.
+var wait_ids: std.ArrayList(u32) = .empty;
+
+fn noteWait(id: u32) void {
+    if (!wait_mode or std.mem.indexOfScalar(u32, wait_ids.items, id) != null) return;
+    wait_ids.append(gpa, id) catch {};
+}
+
+/// Whether `--wait` has a tab to wait for.
+pub fn hasWaited() bool {
+    return wait_ids.items.len > 0;
+}
+
+/// Tab `id` closed: the last one `--wait` waited for quits Zag.
+fn unwait(id: u32) void {
+    const i = std.mem.indexOfScalar(u32, wait_ids.items, id) orelse return;
+    _ = wait_ids.swapRemove(i);
+    if (wait_ids.items.len == 0) quitSoon();
+}
+
+/// Quits Zag on the next turn of the run loop, so the shell that started
+/// it with `--wait` gets control back.
+pub fn quitSoon() void {
+    const app = msg(Id, objc.class("NSApplication"), "sharedApplication", .{});
+    msg(void, app, "performSelector:withObject:afterDelay:", .{ objc.sel_registerName("terminate:"), @as(Id, null), @as(f64, 0) });
+}
+
+/// Opens a file named on the command line like `openFile`, with the caret
+/// on 1-based `line` and `col` when a line is given (`file:line:col`).
+pub fn openArg(path: []const u8, line: ?usize, col: usize) bool {
+    if (!openFile(path)) return false;
+    const abs = files.absolute(gpa, path) catch return true;
+    defer gpa.free(abs);
+    if (files.isDir(abs)) return true;
+    const h = holder(abs) orelse return true;
+    if (line) |n| if (h.j == h.d.at) {
+        var qb: [48]u8 = undefined;
+        const q = std.fmt.bufPrint(&qb, "{d}:{d}", .{ n, col }) catch "";
+        if (lineTarget(h.d, q)) |to| {
+            h.d.file.ed.moveTo(to, false);
+            center(h.d);
+            refresh(h.d);
+        }
+    };
+    noteWait(tabPage(h.d, h.j).id);
+    return true;
+}
+
+/// Most bytes `zag -` reads from standard input.
+const max_stdin = 64 << 20;
+
+/// `zag -`: what's piped in, as an untitled tab named stdin. A terminal
+/// on standard input has nothing piped in, so it's left alone.
+pub fn openStdin() bool {
+    if (std.c.isatty(0) != 0) return false;
+    var list: std.ArrayList(u8) = .empty;
+    while (true) {
+        list.ensureUnusedCapacity(gpa, 64 << 10) catch {
+            list.deinit(gpa);
+            return false;
+        };
+        const room = list.unusedCapacitySlice();
+        const n = std.c.read(0, room.ptr, room.len);
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            break;
+        }
+        if (n == 0) break;
+        list.items.len += @intCast(n);
+        if (list.items.len > max_stdin) {
+            list.deinit(gpa);
+            alert("Couldn't read standard input.", "Zag reads at most 64 MB from a pipe.");
+            return false;
+        }
+    }
+    const bytes = list.toOwnedSlice(gpa) catch {
+        list.deinit(gpa);
+        return false;
+    };
+    if (looksBinary(bytes)) {
+        gpa.free(bytes);
+        alert("Standard input looks like a binary file.", "Zag opens text only.");
+        return false;
+    }
+    var pg: Page = .{ .ed = Editor.initOwned(gpa, bytes) catch return false, .id = newId(), .rise = true, .hand = true };
+    pg.title_len = copyTrunc(&pg.title, "stdin").len;
+    pg.lang = syntax.detect("stdin", pg.ed.buf.line(0));
+    // Unedited, it needs no draft yet.
+    pg.drafted = pg.ed.buf.changes;
+    pg.draft_armed = pg.ed.buf.changes;
+    styleEditor(&pg);
+    const id = pg.id;
+    const d = blankDoc() orelse newDoc() orelse {
+        pg.deinit();
+        return false;
+    };
+    if (!putTab(d, pg, d.at + 1)) {
+        pg.deinit();
+        return false;
+    }
+    noteWait(id);
+    front(d);
+    return true;
 }
 
 /// The first live card and tab holding `abs`.
@@ -1967,51 +2232,69 @@ fn loadPage(abs: [:0]const u8) ?Page {
         return null;
     }
     var ed = Editor.initOwned(gpa, bytes) catch return null;
-    styleEditor(&ed);
     const z = gpa.dupeSentinel(u8, abs, 0) catch {
         ed.deinit(gpa);
         return null;
     };
-    const t = ed.text();
-    var sy: f64 = 0;
+    var pg: Page = .{ .ed = ed, .path = z, .lang = syntax.detect(abs, ed.buf.line(0)), .stamp = if (snapshot) |s| s.stamp else null, .id = newId(), .rise = true, .new_file = missing, .locked = !missing and !files.writable(abs) };
+    styleEditor(&pg);
     if (placeOf(abs)) |pl| {
-        const c = editor.charStart(t, @min(pl.cur, t.len));
-        ed.select(c, c);
-        sy = pl.sy;
+        const c = editor.charStartBuf(pg.ed.buf, @min(pl.cur, pg.ed.len()));
+        pg.ed.select(c, c);
+        pg.sy = pl.sy;
     }
-    return .{ .ed = ed, .path = z, .lang = syntax.detect(abs, firstLine(t)), .stamp = if (snapshot) |s| s.stamp else null, .sy = sy, .id = newId(), .rise = true, .new_file = missing, .locked = !missing and !files.writable(abs) };
-}
-
-/// The text's first line, which `syntax.detect` reads for a `#!` or `<?php`.
-fn firstLine(t: []const u8) []const u8 {
-    return t[0 .. std.mem.indexOfScalar(u8, t, '\n') orelse t.len];
+    return pg;
 }
 
 /// The page's language for `path`: the one picked by hand, else what its
-/// name or first line says.
+/// name or first line says (`#!` or `<?php`).
 fn langOf(p: *const Page, path: []const u8) *const syntax.Lang {
     if (p.lang_i) |i| return syntax.languages[i].lang;
-    return syntax.detect(path, firstLine(p.ed.text()));
+    return syntax.detect(path, p.ed.buf.line(0));
 }
 
 fn blankPage() ?Page {
-    var ed = Editor.init(gpa, "") catch return null;
-    styleEditor(&ed);
-    return .{ .ed = ed, .id = newId() };
+    var pg: Page = .{ .ed = Editor.init(gpa, "") catch return null, .id = newId() };
+    styleEditor(&pg);
+    return pg;
 }
 
-/// Gives an editor the settings' tab width, and their indent when its text
-/// doesn't show one of its own.
-fn styleEditor(ed: *Editor) void {
-    ed.tab_width = conf.tab_width;
-    const m = editor.indentMarks(&ed.buf);
-    if (!m.tab and !m.two) {
-        ed.indent = if (conf.indent_with == .tabs) "\t" else "    ";
+/// Gives a page's editor what Tab and Return insert and where its tab
+/// stops fall: an `.editorconfig` for its file decides first, then the
+/// indent its own text shows, then the settings.
+fn styleEditor(pg: *Page) void {
+    const ed = &pg.ed;
+    // The indent its own text showed, which settings don't replace.
+    const own = ed.detected_indent;
+    if (!own) {
+        // A spaces indent is one tab stop wide. It stays the settings' to change.
+        ed.setIndent(conf.indent_with == .tabs, conf.tab_width);
+        ed.detected_indent = false;
+    } else if (std.mem.startsWith(u8, ed.indent, "\t")) {
+        // A tab-indented file doesn't say how wide its tabs are.
+        ed.tab_width = conf.tab_width;
     }
+    const ec = editorconfig.resolve(gpa, pg.path orelse return);
+    if (ec.indent_style != null or ec.indent_size != null) {
+        const tabs = if (ec.indent_style) |s| s == .tab else std.mem.startsWith(u8, ed.indent, "\t");
+        ed.setIndent(tabs, ec.indent_size orelse ec.tab_width orelse ed.tab_width);
+    }
+    if (ec.tab_width) |w| {
+        if (std.mem.startsWith(u8, ed.indent, "\t")) {
+            ed.tab_width = w;
+        } else if (ec.indent_style == null and ec.indent_size == null and !own) {
+            // A tab width alone sets the settings' spaces indent too, so the
+            // indent and the tab stops agree.
+            ed.setIndent(false, w);
+        }
+    }
+    if (ec.end_of_line) |eol| ed.eol = if (eol == .crlf) "\r\n" else "\n";
+    pg.ec_trim_trailing = ec.trim_trailing_whitespace;
+    pg.ec_final_newline = ec.insert_final_newline;
 }
 
 fn isBlank(d: *const Doc) bool {
-    return d.file.path == null and d.file.ed.text().len == 0;
+    return d.file.path == null and d.file.ed.len() == 0;
 }
 
 /// The card's only tab is an empty untitled file, which the next file it
@@ -2026,7 +2309,7 @@ fn replaceable(d: *const Doc) bool {
 /// instead. False when it can't.
 fn park(d: *Doc) bool {
     if (replaceable(d)) {
-        if (!discardDraft(&d.file)) return false;
+        if (!discardDraft(&d.file, .page)) return false;
         d.file.deinit();
         return true;
     }
@@ -2067,20 +2350,19 @@ fn install(d: *Doc, pg: Page) void {
     d.load.snap(if (pg.rise) 0 else swap_from);
     d.load.aimOver(1, if (pg.rise) load_time else fade_time, now);
     d.caret_fade = true;
-    var rebuilt = false;
-    if (d.file.path) |p| if (relOf(p)) |rel| {
-        revealFile(rel);
-        if (d.win.focus == d) d.win.side_find = true;
+    const w = d.win;
+    if (d.file.path) |p| if (relOf(w, p)) |rel| {
+        revealFile(w, rel);
+        if (w.focus == d) w.side_find = true;
     };
-    if (!restoring and tree_stale) {
-        rebuildTree();
-        rebuilt = true;
-    }
+    if (!restoring and w.tree_stale) rebuildTree(w);
     named(d);
+    // The file on show, and its folder, are watched for changes from other apps.
+    noteWatches();
     if (!restoring) {
-        if (rebuilt) refreshAll() else refreshWin(d.win);
+        refreshWin(w);
         // Finish ownership transfers before a disk check can enter a modal loop.
-        objc.later(d.win.view, "checkFiles:", null, 0);
+        objc.later(w.view, "checkFiles:", null, 0);
     }
 }
 
@@ -2322,7 +2604,7 @@ fn closeTab(d: *Doc, at: usize) void {
         }
         if (tabCount(d) == 1) return closeTab(d, j);
     }
-    if (!discardDraft(tabPage(d, j))) return;
+    if (!discardDraft(tabPage(d, j), .page)) return;
     var pg = takeTab(d, j) orelse return;
     noteClosed(&pg);
     pg.deinit();
@@ -2530,7 +2812,7 @@ fn foldCard(d: *Doc) void {
     const leaf = nodeOf(w.cards, d) orelse return;
     const up = leaf.up orelse return;
     if (up.going != null) return;
-    for (0..tabCount(d)) |j| if (!discardDraft(tabPage(d, j))) return;
+    for (0..tabCount(d)) |j| if (!discardDraft(tabPage(d, j), .{ .card = d })) return;
     cancelCardDrag(d);
     for (0..tabCount(d)) |j| noteClosed(tabPage(d, j));
     const g: u1 = if (up.kids[0] == leaf) 0 else 1;
@@ -2646,6 +2928,7 @@ fn closePane(d: *Doc) void {
     if (std.mem.indexOfScalar(*Doc, docs.items, d)) |i| _ = docs.orderedRemove(i);
     d.deinit();
     gpa.destroy(d);
+    noteWatches();
 }
 
 /// The card under `p`, in the view's coordinates. Cards that are folding
@@ -2819,7 +3102,7 @@ fn closeCard(d: *Doc) void {
     if (d.win.cards.pane != null) return msg(void, d.win.window, "performClose:", .{@as(Id, null)});
     var n: usize = 0;
     var one: usize = 0;
-    for (0..tabCount(d)) |j| if (tabPage(d, j).loses()) {
+    for (0..tabCount(d)) |j| if (asks(false, tabPage(d, j), .{ .card = d })) {
         n += 1;
         one = j;
     };
@@ -2900,7 +3183,9 @@ pub fn count() usize {
     return wins.items.len;
 }
 
-/// A new window with one card holding an empty untitled file.
+/// A new window with one card holding an empty untitled file. It starts
+/// with no folder, except the first one, which takes the folder Zag
+/// started in when no session window did.
 pub fn newDoc() ?*Doc {
     const leaf = gpa.create(Node) catch return null;
     const w = newWin(leaf) orelse {
@@ -2916,6 +3201,11 @@ pub fn newDoc() ?*Doc {
     const fr = defaultFrame();
     d.size = .{ .x = fr.w, .y = fr.h };
     d.fin = d.size;
+    if (startup_root) |r| {
+        startup_root = null;
+        adoptWinRoot(w, r);
+        rebuildTree(w);
+    }
     finishWin(w);
     named(d);
     refresh(d);
@@ -2930,6 +3220,7 @@ fn abandonWin(w: *Win) void {
     if (std.mem.indexOfScalar(*Win, wins.items, w)) |i| _ = wins.orderedRemove(i);
     gpa.destroy(w.cards);
     msg(void, w.window, "close", .{});
+    w.deinit();
     gpa.destroy(w);
 }
 
@@ -2952,7 +3243,9 @@ fn newWin(leaf: *Node) ?*Win {
     const style: usize = 1 | 2 | 4 | 8 | (1 << 15);
     const win = msg(Id, msg(Id, objc.class("NSWindow"), "alloc", .{}), "initWithContentRect:styleMask:backing:defer:", .{ frame, style, @as(usize, 2), false });
     const view = msg(Id, msg(Id, view_class, "alloc", .{}), "initWithFrame:", .{frame});
-    w.* = .{ .window = win, .view = view, .cards = leaf, .focus = undefined };
+    w.* = .{ .window = win, .view = view, .cards = leaf, .focus = undefined, .id = next_win_id };
+    next_win_id += 1;
+    w.tree.show_hidden = conf.show_hidden;
     setWin(view, w);
     msg(void, view, "setWantsLayer:", .{true});
     msg(void, view, "registerForDraggedTypes:", .{msg(Id, objc.class("NSArray"), "arrayWithObject:", .{NSPasteboardTypeFileURL})});
@@ -3159,7 +3452,7 @@ fn settle(w: *Win, quit: bool) bool {
     var n: usize = 0;
     var one: ?TabRef = null;
     for (docs.items) |d| if (d.win == w and !d.closing) {
-        for (0..tabCount(d)) |j| if (asks(quit, tabPage(d, j))) {
+        for (0..tabCount(d)) |j| if (asks(quit, tabPage(d, j), .{ .win = w })) {
             n += 1;
             one = .{ .d = d, .j = j };
         };
@@ -3172,7 +3465,7 @@ fn settle(w: *Win, quit: bool) bool {
     defer gpa.free(ids);
     var at: usize = 0;
     for (docs.items) |d| if (d.win == w and !d.closing) {
-        for (0..tabCount(d)) |j| if (asks(quit, tabPage(d, j))) {
+        for (0..tabCount(d)) |j| if (asks(quit, tabPage(d, j), .{ .win = w })) {
             ids[at] = tabPage(d, j).id;
             at += 1;
         };
@@ -3183,8 +3476,14 @@ fn settle(w: *Win, quit: bool) bool {
     return savePages(ids);
 }
 
-fn asks(quit: bool, p: *const Page) bool {
-    return if (quit) p.edited() else p.loses();
+/// Whether closing what `going` takes, or quitting, asks about `p`. Text
+/// that several views show is asked about once, from its first view, and
+/// not at all while a view of it outside `going` stays open.
+fn asks(quit: bool, p: *const Page, going: Going) bool {
+    if (!(if (quit) p.edited() else p.losesAlone())) return false;
+    if (!p.ed.isShared()) return true;
+    if (quit) return firstView(p, null) == p;
+    return !livePeer(p, going) and firstView(p, going) == p;
 }
 
 /// Saves the file on show, then each page `settle` asked about in tab order.
@@ -3192,11 +3491,11 @@ fn saveAll(d: *Doc, quit: bool) bool {
     const ids = gpa.alloc(u32, tabCount(d)) catch return false;
     defer gpa.free(ids);
     var n: usize = 0;
-    if (asks(quit, &d.file)) {
+    if (asks(quit, &d.file, .{ .card = d })) {
         ids[n] = d.file.id;
         n += 1;
     }
-    for (0..tabCount(d)) |j| if (j != d.at and asks(quit, tabPage(d, j))) {
+    for (0..tabCount(d)) |j| if (j != d.at and asks(quit, tabPage(d, j), .{ .card = d })) {
         ids[n] = tabPage(d, j).id;
         n += 1;
     };
@@ -3232,11 +3531,13 @@ pub fn settleAll() bool {
         alert("Couldn't save drafts.", "Zag couldn't checkpoint every untitled file or remove a saved file's old draft. Free disk space or restore access to the Drafts folder, then quit again.");
         return false;
     }
-    saveSession() catch {
+    // `zag --wait` leaves the session the last full run saved alone.
+    if (!wait_mode) saveSession() catch {
         alert("Couldn't save the session.", "Zag couldn't save every window. Free memory or disk space and restore access to preferences, then quit again.");
         return false;
     };
     quitting = true;
+    stopWatches();
     return true;
 }
 
@@ -3248,7 +3549,7 @@ fn save(d: *Doc, as: bool) bool {
     if (d.file.path == null or as) {
         const p = msg(Id, objc.class("NSSavePanel"), "savePanel", .{});
         msg(void, p, "setNameFieldStringValue:", .{objc.str(d.file.name())});
-        if (root) |r| msg(void, p, "setDirectoryURL:", .{msg(Id, objc.class("NSURL"), "fileURLWithPath:", .{objc.str(r)})});
+        if (d.win.root) |r| msg(void, p, "setDirectoryURL:", .{msg(Id, objc.class("NSURL"), "fileURLWithPath:", .{objc.str(r)})});
         if (runModal(p) != 1 or !showing(d, id)) return false;
         const path = objc.utf8(msg(Id, msg(Id, p, "URL", .{}), "path", .{}));
         const z = gpa.dupeSentinel(u8, path, 0) catch return false;
@@ -3272,13 +3573,13 @@ fn save(d: *Doc, as: bool) bool {
         if (fresh) |z| gpa.free(z);
         return false;
     }
-    if (conf.trim_trailing_whitespace) d.file.ed.trimTrailingWhitespace(gpa) catch {
+    if (d.file.ec_trim_trailing orelse conf.trim_trailing_whitespace) d.file.ed.trimTrailingWhitespace(gpa) catch {
         if (fresh) |z| gpa.free(z);
         refresh(d);
         alert("Couldn't prepare this file for saving.", "Zag couldn't trim trailing whitespace. The file on disk has not changed.");
         return false;
     };
-    if (conf.ensure_final_newline) d.file.ed.ensureFinalNewline(gpa) catch {
+    if (d.file.ec_final_newline orelse conf.ensure_final_newline) d.file.ed.ensureFinalNewline(gpa) catch {
         if (fresh) |z| gpa.free(z);
         refresh(d);
         alert("Couldn't prepare this file for saving.", "Zag couldn't add the final newline. The file on disk has not changed.");
@@ -3322,6 +3623,8 @@ fn save(d: *Doc, as: bool) bool {
         d.file.path = abs;
         copies_closed = dropCopies(d, abs);
         d.file.lang = langOf(&d.file, abs);
+        // The new folder's `.editorconfig` decides how the file indents.
+        styleEditor(&d.file);
         clearSyntax(d);
         named(d);
     } else if (d.file.stamp == null) {
@@ -3346,6 +3649,7 @@ fn save(d: *Doc, as: bool) bool {
     d.file.stamp = written;
     d.file.new_file = false;
     d.file.locked = !files.writable(d.file.path.?);
+    syncSharedPeers(&d.file);
     toast(d.win, "saved");
     noteRecent(d.file.path.?);
     if (draft_cleanup_failed) {
@@ -3362,15 +3666,18 @@ fn save(d: *Doc, as: bool) bool {
         _ = loadSettings();
         if (!showing(d, id)) return false;
     }
-    // A new file shows in the tree when its folder's rows are listed; every
-    // file's dot goes away.
-    if (relOf(d.file.path.?)) |rel| if (!tree.has(rel) and listed(std.fs.path.dirname(rel))) {
-        rebuildTree();
-        refreshAll();
-        return true;
-    };
+    // A new file shows in each tree that lists its folder's rows; every
+    // file's dot goes away. Save As may move the file to another folder.
+    noteWatches();
     refresh(d);
-    for (wins.items) |w| redrawSide(w);
+    for (wins.items) |w| {
+        if (relOf(w, d.file.path.?)) |rel| if (!w.tree.has(rel) and listed(w, std.fs.path.dirname(rel))) {
+            rebuildTree(w);
+            refreshWin(w);
+            continue;
+        };
+        redrawSide(w);
+    }
     return true;
 }
 
@@ -3397,19 +3704,228 @@ fn dropCopies(keep: *Doc, abs: []const u8) bool {
     return true;
 }
 
-/// The first live tab holding `abs`, skipping `keep`'s active file when given.
+/// The first live tab holding `abs`, skipping `keep`'s active file, and the
+/// other views of its text, when given.
 fn copyOf(abs: []const u8, keep: ?*Doc) ?TabRef {
     for (docs.items) |d| if (!d.closing) for (0..tabCount(d)) |j| {
         const p = tabPage(d, j);
-        if ((keep == null or p != &keep.?.file) and p.path != null and std.mem.eql(u8, p.path.?, abs)) return .{ .d = d, .j = j };
+        if (keep) |k| if (p.ed.buf == k.file.ed.buf) continue;
+        if (p.path != null and std.mem.eql(u8, p.path.?, abs)) return .{ .d = d, .j = j };
     };
     return null;
 }
 
-/// Whether the rows of folder `rel` (null for the root) are on the tree's list.
-fn listed(rel: ?[]const u8) bool {
+// ---- views sharing a file ----
+
+/// What a close takes away: one tab, a card with its tabs, or a window.
+const Going = union(enum) { page, card: *const Doc, win: *const Win };
+
+/// A page other than `p` that shows `p`'s text and stays open when
+/// `going` closes: in a card that isn't folding away, outside `going`.
+fn heir(p: *const Page, going: Going) ?*Page {
+    if (!p.ed.isShared()) return null;
+    for (docs.items) |o| {
+        if (o.closing) continue;
+        switch (going) {
+            .page => {},
+            .card => |c| if (o == c) continue,
+            .win => |w| if (o.win == w) continue,
+        }
+        for (0..tabCount(o)) |j| {
+            const q = tabPage(o, j);
+            if (q != p and q.ed.buf == p.ed.buf) return q;
+        }
+    }
+    return null;
+}
+
+fn livePeer(p: *const Page, going: Going) bool {
+    return heir(p, going) != null;
+}
+
+/// The first page in card order that shows `p`'s text, among what
+/// `within` covers when given; `p` itself when no card shows it.
+fn firstView(p: *const Page, within: ?Going) *const Page {
+    for (docs.items) |o| {
+        if (o.closing) continue;
+        if (within) |g| switch (g) {
+            .page => return p,
+            .card => |c| if (o != c) continue,
+            .win => |w| if (o.win != w) continue,
+        };
+        for (0..tabCount(o)) |j| {
+            const q = tabPage(o, j);
+            if (q.ed.buf == p.ed.buf) return q;
+        }
+    }
+    return p;
+}
+
+/// A second live view of `src`'s text: a tab of its own with its own
+/// caret and scroll, on the same buffer, so an edit in either shows in
+/// both. Null for an empty untitled file.
+fn clonePage(src: *Page) ?Page {
+    if (src.path == null and src.ed.len() == 0) return null;
+    const path = if (src.path) |p| gpa.dupeSentinel(u8, p, 0) catch return null else null;
+    src.ed.follow();
+    var ed = Editor.initShared(src.ed.buf);
+    ed.indent = src.ed.indent;
+    ed.eol = src.ed.eol;
+    ed.tab_width = src.ed.tab_width;
+    ed.detected_indent = src.ed.detected_indent;
+    ed.select(src.ed.cur, src.ed.cur);
+    var pg: Page = .{
+        .ed = ed,
+        .path = path,
+        .lang = src.lang,
+        .lang_i = src.lang_i,
+        .stamp = src.stamp,
+        .locked = src.locked,
+        .new_file = src.new_file,
+        .ec_trim_trailing = src.ec_trim_trailing,
+        .ec_final_newline = src.ec_final_newline,
+        .id = newId(),
+        .sx = src.sx,
+        .sy = src.sy,
+        .hand = src.hand,
+        .syn_seen = src.ed.buf.changes,
+    };
+    pg.title = src.title;
+    pg.title_len = src.title_len;
+    return pg;
+}
+
+/// After `src`'s text changed, or its file was saved or reloaded: every
+/// other page showing the text moves its carets past the edits, takes
+/// the file's name and what Zag knows of it on disk, and its card redraws.
+fn syncSharedPeers(src: *Page) void {
+    src.ed.follow();
+    const b = src.ed.buf;
+    if (b.refs < 2) return;
+    for (docs.items) |o| {
+        var held = false;
+        for (0..tabCount(o)) |j| {
+            const p = tabPage(o, j);
+            if (p == src or p.ed.buf != b) continue;
+            held = true;
+            p.ed.follow();
+            p.stamp = src.stamp;
+            p.locked = src.locked;
+            p.new_file = src.new_file;
+            // Every view of the text writes it the same way and reads it in
+            // the same language.
+            p.ed.eol = src.ed.eol;
+            p.ed.indent = src.ed.indent;
+            p.ed.tab_width = src.ed.tab_width;
+            p.ed.detected_indent = src.ed.detected_indent;
+            if (p.lang != src.lang or !std.meta.eql(p.lang_i, src.lang_i)) {
+                p.lang = src.lang;
+                p.lang_i = src.lang_i;
+                if (syntax.needsState(p.lang)) p.states.clearRetainingCapacity() else p.states.clearAndFree(gpa);
+                if (j == o.at) clearSyntax(o);
+            }
+            const sp = src.path orelse continue;
+            if (p.path != null and std.mem.eql(u8, p.path.?, sp)) continue;
+            // Save As named the text: every view of it takes the name.
+            const own = gpa.dupeSentinel(u8, sp, 0) catch continue;
+            if (p.path) |old| gpa.free(old);
+            p.path = own;
+            removeDraft(&p.draft, p.path) catch {};
+            p.drafted = null;
+            p.lang = langOf(p, own);
+            if (syntax.needsState(p.lang)) p.states.clearRetainingCapacity() else p.states.clearAndFree(gpa);
+            // Its tab draws its new name.
+            if (slotOf(o, p.id)) |k| o.slots.items[k].drop();
+            if (j == o.at) {
+                clearSyntax(o);
+                named(o);
+            }
+        }
+        if (!held) continue;
+        // A find in the selection keeps inside the text another view cut short.
+        if (o.find_range) |*r| {
+            const n = o.file.ed.len();
+            r.* = .{ @min(r[0], n), @min(r[1], n) };
+        }
+        if (!o.closing) refresh(o);
+    }
+}
+
+/// Before `p` lets go of a buffer other pages share: they catch up with
+/// its edits, forget what they cached of the text (`p` may have taken the
+/// buffer's record of changed lines), and the first takes over its draft.
+fn leaveShared(p: *Page) void {
+    const b = p.ed.buf;
+    for (docs.items) |o| for (0..tabCount(o)) |j| {
+        const q = tabPage(o, j);
+        if (q == p or q.ed.buf != b) continue;
+        q.ed.follow();
+        q.syn_from = @min(q.syn_from, touchedSince(b, q.syn_seen));
+        if (j == o.at) o.vfirst.clearRetainingCapacity();
+        if (p.draft != null and q.draft == null) {
+            q.draft = p.draft;
+            q.drafted = null;
+            p.draft = null;
+            if (!o.closing) objc.later(o.win.view, "saveDrafts:", null, 1);
+        }
+    };
+}
+
+/// The first line the buffer's edits since its change `n` touched: none
+/// (maxInt) when nothing changed, 0 when the journal doesn't reach back.
+fn touchedSince(b: *const buffer.Buffer, n: u64) usize {
+    if (b.changes - n > buffer.journal_len) return 0;
+    var from: usize = std.math.maxInt(usize);
+    var k = n;
+    while (k < b.changes) : (k += 1) from = @min(from, b.changeAt(k).?.line);
+    return from;
+}
+
+/// Before page `p` draws: the lines it must lex again, from its own
+/// record when the buffer is shared, since another view may have taken
+/// the buffer's. The buffer then says every line from there changed.
+fn shareTouched(p: *Page) void {
+    const b = p.ed.buf;
+    var from = p.syn_from;
+    if (b.refs > 1) from = @min(from, touchedSince(b, p.syn_seen));
+    p.syn_from = std.math.maxInt(usize);
+    p.syn_seen = b.changes;
+    if (from == std.math.maxInt(usize)) return;
+    b.touched = @min(b.touched, from);
+    b.lines_shifted = true;
+    b.line_delta = null;
+}
+
+/// A second live view of `src` where `dr` says, taking typing there.
+fn mirrorAt(src: *Page, dr: Drop) void {
+    var pg = clonePage(src) orelse return toast(dr.card.win, "an empty file has nothing to show twice");
+    const to = landing(dr) orelse return pg.deinit();
+    if (!putTab(to, pg, dr.k)) return pg.deinit();
+    focus(to);
+    to.ring_t0 = CACurrentMediaTime();
+}
+
+/// Open in Split View: card `d`'s tab `j` a second time, live, in a new
+/// card right of it, or under it when it's too narrow. A card too small
+/// for either shakes.
+fn mirrorSplit(d: *Doc, j: usize) void {
+    const zone: Zone = if (roomFor(d, false)) .right else if (roomFor(d, true)) .bottom else {
+        d.card_shake_t0 = CACurrentMediaTime();
+        haptic(.level);
+        return refresh(d);
+    };
+    mirrorAt(tabPage(d, j), .{ .card = d, .zone = zone });
+}
+
+/// View > Duplicate View in Split: the file on show, live, beside it.
+fn mirrorView(d: *Doc) void {
+    mirrorSplit(d, d.at);
+}
+
+/// Whether the rows of folder `rel` (null for the root) are on `w`'s tree's list.
+fn listed(w: *const Win, rel: ?[]const u8) bool {
     const r = rel orelse return true;
-    return tree.isOpen(r) and tree.has(r);
+    return w.tree.isOpen(r) and w.tree.has(r);
 }
 
 fn runOpenPanel(choose_files: bool, multiple: bool) void {
@@ -3417,7 +3933,8 @@ fn runOpenPanel(choose_files: bool, multiple: bool) void {
     msg(void, p, "setCanChooseDirectories:", .{true});
     msg(void, p, "setCanChooseFiles:", .{choose_files});
     msg(void, p, "setAllowsMultipleSelection:", .{multiple});
-    if (root) |r| msg(void, p, "setDirectoryURL:", .{msg(Id, objc.class("NSURL"), "fileURLWithPath:", .{objc.str(if (choose_files) r else std.fs.path.dirname(r) orelse r)})});
+    const kd = keyDoc();
+    if (if (kd) |k| k.win.root else null) |r| msg(void, p, "setDirectoryURL:", .{msg(Id, objc.class("NSURL"), "fileURLWithPath:", .{objc.str(if (choose_files) r else std.fs.path.dirname(r) orelse r)})});
     if (runModal(p) != 1) return;
     const urls = msg(Id, p, "URLs", .{});
     for (0..msg(usize, urls, "count", .{})) |i| {
@@ -3558,12 +4075,14 @@ fn placeOf(p: []const u8) ?Place {
 }
 
 /// On quit: every window's frame and cards, back to front, for next launch.
-/// A window is its frame, then its layout, tab-separated: a split is
+/// A window is its frame, then its folder (`!1r` and the path in hex) when
+/// it has one, then its layout, tab-separated: a split is
 /// `|r` or `|d` (side by side or one above the other) and the first
 /// card's share, followed by its two halves; a card is `#n,a,f` (n tabs,
 /// the tab on show, 1 when it has the focus) followed by its n paths.
 /// Path tokens use !1f (file) or !1d (draft), then lowercase hex bytes.
-/// Empty untitled tabs aren't kept; restore also accepts legacy raw paths.
+/// Empty untitled tabs aren't kept; restore also accepts legacy raw paths
+/// and the old single folder under the `root` key, which this drops.
 fn saveSession() !void {
     for (docs.items) |d| if (!d.closing) rememberPlace(&d.file);
     if (places_due) writePlaces(null);
@@ -3585,8 +4104,6 @@ fn saveSession() !void {
         const w = msg(Id, order, "objectAtIndex:", .{i});
         for (wins.items) |wn| if (wn.window == w) try saveWin(wn, &line, out);
     }
-    const root_name = if (root) |r| objc.str(r) else null;
-    if (root != null and root_name == null) return error.OutOfMemory;
     const session_key = objc.str("session");
     const root_key = objc.str("root");
     if (session_key == null or root_key == null) return error.OutOfMemory;
@@ -3596,28 +4113,27 @@ fn saveSession() !void {
     defer msg(void, old_session, "release", .{});
     defer msg(void, old_root, "release", .{});
     msg(void, def, "setObject:forKey:", .{ out, session_key });
-    if (root_name != null) {
-        msg(void, def, "setObject:forKey:", .{ root_name, root_key });
-    } else msg(void, def, "removeObjectForKey:", .{root_key});
+    // Each window's line holds its own folder now.
+    msg(void, def, "removeObjectForKey:", .{root_key});
     if (!msg(bool, def, "synchronize", .{})) {
         if (old_session != null) {
             msg(void, def, "setObject:forKey:", .{ old_session, session_key });
         } else msg(void, def, "removeObjectForKey:", .{session_key});
-        if (old_root != null) {
-            msg(void, def, "setObject:forKey:", .{ old_root, root_key });
-        } else msg(void, def, "removeObjectForKey:", .{root_key});
+        if (old_root != null) msg(void, def, "setObject:forKey:", .{ old_root, root_key });
         return error.SessionWriteFailed;
     }
 }
 
-/// One window's session line.
+/// One window's session line. A window with a folder is kept even with no
+/// files, so its folder comes back.
 fn saveWin(wn: *Win, line: *std.ArrayList(u8), out: Id) !void {
     line.clearRetainingCapacity();
     const frame = msg(Id, wn.window, "stringWithSavedFrame", .{});
     if (frame == null) return error.OutOfMemory;
     try line.appendSlice(gpa, objc.utf8(frame));
+    if (wn.root) |r| try saveSessionPath(line, r, 'r');
     const kept = try saveLayout(wn, wn.cards, line);
-    if (kept > 0) {
+    if (kept > 0 or wn.root != null) {
         const text = objc.str(line.items);
         if (text == null) return error.OutOfMemory;
         msg(void, out, "addObject:", .{text});
@@ -3640,8 +4156,8 @@ fn saveLayout(w: *const Win, n: *const Node, out: *std.ArrayList(u8)) !usize {
         for (0..tabCount(d)) |j| {
             const pg = tabPage(d, j);
             if (pg.path) |p| {
-                try saveSessionPath(out, p, false);
-            } else if (pg.draft) |p| try saveSessionPath(out, p, true);
+                try saveSessionPath(out, p, 'f');
+            } else if (pg.draft) |p| try saveSessionPath(out, p, 'd');
         }
         return kept;
     }
@@ -3653,8 +4169,10 @@ fn saveLayout(w: *const Win, n: *const Node, out: *std.ArrayList(u8)) !usize {
     return try saveLayout(w, n.kids[0], out) + try saveLayout(w, n.kids[1], out);
 }
 
-fn saveSessionPath(out: *std.ArrayList(u8), path: []const u8, draft: bool) !void {
-    try out.appendSlice(gpa, if (draft) "\t!1d" else "\t!1f");
+/// Writes a path token: `kind` is f (file), d (draft) or r (window folder).
+fn saveSessionPath(out: *std.ArrayList(u8), path: []const u8, kind: u8) !void {
+    try out.appendSlice(gpa, "\t!1");
+    try out.append(gpa, kind);
     const hex = "0123456789abcdef";
     try out.ensureUnusedCapacity(gpa, path.len * 2);
     for (path) |b| {
@@ -3667,7 +4185,7 @@ fn sessionPath(token: []const u8) ![:0]u8 {
     if (!std.mem.startsWith(u8, token, "!1")) {
         return gpa.dupeSentinel(u8, if (std.mem.startsWith(u8, token, "*")) token[1..] else token, 0);
     }
-    if (token.len < 3 or (token[2] != 'f' and token[2] != 'd')) return error.BadSessionPath;
+    if (token.len < 3 or (token[2] != 'f' and token[2] != 'd' and token[2] != 'r')) return error.BadSessionPath;
     const hex = token[3..];
     if (hex.len % 2 != 0) return error.BadSessionPath;
     const path = try gpa.allocSentinel(u8, hex.len / 2, 0);
@@ -3683,9 +4201,9 @@ test "session paths round trip delimiters and retain legacy paths" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
     for ([_][]const u8{ "/tmp/a\tb\nc%*!", "/tmp/plain" }) |path| {
-        for ([_]bool{ false, true }) |draft| {
+        for ([_]u8{ 'f', 'd', 'r' }) |kind| {
             out.clearRetainingCapacity();
-            try saveSessionPath(&out, path, draft);
+            try saveSessionPath(&out, path, kind);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.items, "\t"));
             const decoded = try sessionPath(out.items[1..]);
             defer gpa.free(decoded);
@@ -3702,8 +4220,9 @@ test "session paths round trip delimiters and retain legacy paths" {
     try std.testing.expectError(error.BadSessionPath, sessionPath("!1d00"));
 }
 
-/// The last session's folder, owned by gpa, or null when it's gone or unset.
-pub fn savedRoot() ?[:0]u8 {
+/// The old single folder of sessions saved before each window kept its
+/// own, owned by gpa, or null when it's gone or unset.
+fn legacyRoot() ?[:0]u8 {
     const saved = msg(Id, defaults(), "stringForKey:", .{objc.str("root")});
     if (saved == null) return null;
     const z = gpa.dupeSentinel(u8, objc.utf8(saved), 0) catch return null;
@@ -3712,11 +4231,13 @@ pub fn savedRoot() ?[:0]u8 {
     return null;
 }
 
-/// Reopens last session's windows where they were, with their cards and
-/// tabs, and its folder when Zag started without one. False when no window
-/// opened.
+/// Reopens last session's windows where they were, with their cards,
+/// tabs and folders. The front window takes the folder Zag started in,
+/// when it started in one; an old session's single folder goes to every
+/// window without its own. False when no window opened.
 pub fn restoreSession() bool {
-    if (root == null) if (savedRoot()) |z| adoptRoot(z);
+    const legacy = legacyRoot();
+    defer if (legacy) |z| gpa.free(z);
     // Drafts move from the old folder before any tab takes one's path.
     var db: [std.fs.max_path_bytes]u8 = undefined;
     _ = draftsDir(&db);
@@ -3729,10 +4250,29 @@ pub fn restoreSession() bool {
         const entry = objc.utf8(msg(Id, list, "objectAtIndex:", .{i}));
         const tab = std.mem.indexOfScalar(u8, entry, '\t') orelse continue;
         var it = std.mem.splitScalar(u8, entry[tab + 1 ..], '\t');
-        if (restoreWindow(entry[0..tab], &it)) |w| opened.append(gpa, w) catch showWin(w.window);
+        var saved: ?[:0]u8 = null;
+        if (it.peek()) |t| if (std.mem.startsWith(u8, t, "!1r")) {
+            _ = it.next();
+            saved = sessionPath(t) catch null;
+        };
+        // The last line is the front window.
+        const want: ?[]const u8 = if (i + 1 == n) startup_root orelse saved orelse legacy else saved orelse legacy;
+        var zb: [std.fs.max_path_bytes]u8 = undefined;
+        const dir: ?[]const u8 = if (want) |p| blk: {
+            const z = std.fmt.bufPrintSentinel(&zb, "{s}", .{p}, 0) catch break :blk null;
+            break :blk if (files.isDir(z)) gpa.dupe(u8, p) catch null else null;
+        } else null;
+        if (saved) |s| gpa.free(s);
+        if (restoreWindow(entry[0..tab], &it, dir)) |w| opened.append(gpa, w) catch showWin(w.window);
     }
     restoring = false;
-    if (tree_stale) rebuildTree();
+    // A window that took the terminal's folder leaves none for a new window.
+    if (startup_root) |r| for (opened.items) |w| if (w.root) |wr| if (std.mem.eql(u8, wr, r)) {
+        gpa.free(r);
+        startup_root = null;
+        break;
+    };
+    for (opened.items) |w| if (w.tree_stale) rebuildTree(w);
     refreshAll();
     for (opened.items) |w| showWin(w.window);
     // Files that went away since last time are left out, and said so.
@@ -3747,25 +4287,44 @@ pub fn restoreSession() bool {
     return docs.items.len > 0;
 }
 
-/// A window from one session line, or none when none of its files are left.
-fn restoreWindow(frame: []const u8, it: *std.mem.SplitIterator(u8, .scalar)) ?*Win {
-    const leaf = gpa.create(Node) catch return null;
+/// A window from one session line, showing folder `dir` (owned by gpa)
+/// when given. Without files left, it opens only to show its folder.
+fn restoreWindow(frame: []const u8, it: *std.mem.SplitIterator(u8, .scalar), dir: ?[]const u8) ?*Win {
+    const leaf = gpa.create(Node) catch {
+        if (dir) |r| gpa.free(r);
+        return null;
+    };
     const w = newWin(leaf) orelse {
+        if (dir) |r| gpa.free(r);
         gpa.destroy(leaf);
         return null;
     };
+    // Files reveal their folders in its tree as they come back.
+    if (dir) |r| adoptWinRoot(w, r);
     var lit: ?*Doc = null;
     const restored = restoreNode(w, it, &lit) catch {
         abandonWin(w);
         return null;
     };
-    const n = restored orelse {
-        abandonWin(w);
-        return null;
-    };
-    gpa.destroy(leaf);
-    w.cards = n;
-    w.focus = lit orelse firstPane(n);
+    if (restored) |n| {
+        gpa.destroy(leaf);
+        w.cards = n;
+        w.focus = lit orelse firstPane(n);
+    } else {
+        if (w.root == null) {
+            abandonWin(w);
+            return null;
+        }
+        const d = newPane(w) orelse {
+            abandonWin(w);
+            return null;
+        };
+        leaf.* = .{ .pane = d };
+        w.focus = d;
+        const fr = defaultFrame();
+        d.size = .{ .x = fr.w, .y = fr.h };
+        d.fin = d.size;
+    }
     finishWin(w);
     named(w.focus);
     msg(void, w.window, "setFrameFromString:", .{objc.str(frame)});
@@ -3819,7 +4378,8 @@ fn restoreNode(w: *Win, it: *std.mem.SplitIterator(u8, .scalar), lit: *?*Doc) er
             }
             continue;
         }
-        var pg = (if (draft) loadDraft(z) else loadPage(z)) orelse continue;
+        // A file a card already shows comes back as a second live view of it.
+        var pg = (if (draft) loadDraft(z) else if (holder(z)) |h| clonePage(tabPage(h.d, h.j)) else loadPage(z)) orelse continue;
         // A parked page isn't rising in.
         pg.rise = false;
         d.pages.append(gpa, pg) catch {
@@ -3829,7 +4389,7 @@ fn restoreNode(w: *Win, it: *std.mem.SplitIterator(u8, .scalar), lit: *?*Doc) er
         };
         if (i == head[1] or d.pages.items.len == 1) on = d.pages.items.len - 1;
         // The folders its file is in open in the sidebar.
-        if (pg.path) |pp| if (relOf(pp)) |rel| revealFile(rel);
+        if (pg.path) |pp| if (relOf(w, pp)) |rel| revealFile(w, rel);
     }
     const tabs = d.pages.items.len;
     if (tabs == 0) {
@@ -3907,8 +4467,14 @@ fn keepDraft(p: *Page, final: bool) !void {
         if (final) try removeDraft(&p.draft, p.path);
         return;
     }
+    // Text that several views show keeps one draft, the first view's.
+    if (p.ed.isShared() and firstView(p, null) != p) {
+        try removeDraft(&p.draft, p.path);
+        p.drafted = null;
+        return;
+    }
     if (!final and p.drafted == p.ed.buf.changes) return;
-    if (p.ed.text().len == 0) {
+    if (p.ed.len() == 0) {
         try removeDraft(&p.draft, p.path);
         p.drafted = p.ed.buf.changes;
         return;
@@ -3978,7 +4544,16 @@ test "draft cleanup preserves its named destination and unresolved ownership" {
     try std.testing.expectEqualStrings(loop, draft.?);
 }
 
-fn discardDraft(p: *Page) bool {
+/// Drops the page's draft as it goes with whatever else `going` takes. A
+/// view of the same text that stays open takes the draft over instead.
+fn discardDraft(p: *Page, going: Going) bool {
+    if (p.draft != null) if (heir(p, going)) |q| if (q.draft == null) {
+        q.draft = p.draft;
+        q.drafted = p.drafted;
+        p.draft = null;
+        p.drafted = null;
+        return true;
+    };
     removeDraft(&p.draft, p.path) catch {
         alert("Couldn't discard this draft.", "Zag couldn't remove its checkpoint. Restore access to the Drafts folder, then close the tab again.");
         return false;
@@ -3993,13 +4568,14 @@ var quitting = false;
 /// An untitled tab with the text of the draft at `abs`.
 fn loadDraft(abs: [:0]const u8) ?Page {
     const snapshot = files.read(gpa, abs) catch return null;
-    var ed = Editor.initOwned(gpa, snapshot.bytes) catch return null;
-    styleEditor(&ed);
+    const ed = Editor.initOwned(gpa, snapshot.bytes) catch return null;
     const own = gpa.dupeSentinel(u8, abs, 0) catch {
-        ed.deinit(gpa);
+        var e = ed;
+        e.deinit(gpa);
         return null;
     };
     var pg: Page = .{ .ed = ed, .id = newId(), .draft = own, .drafted = ed.buf.changes, .draft_armed = ed.buf.changes, .rise = true };
+    styleEditor(&pg);
     _ = pg.rename();
     return pg;
 }
@@ -4102,7 +4678,7 @@ pub fn recheckAll() void {
     checkFiles(false);
     // The rows and their cached lines stay unless a read folder moved on
     // disk or the open set changed (see `Tree.fresh`).
-    if (!tree.fresh()) rebuildTree();
+    for (wins.items) |w| if (w.root != null and !w.tree.fresh()) rebuildTree(w);
     refreshAll();
 }
 
@@ -4132,12 +4708,14 @@ fn checkOutside(d: *Doc) void {
     const locked = now != null and !files.writable(p);
     if (locked != d.file.locked) {
         d.file.locked = locked;
+        syncSharedPeers(&d.file);
         refresh(d);
     }
     if (std.meta.eql(now, d.file.stamp)) return;
     if (now == null) {
         d.file.stamp = now;
         d.file.ed.buf.markUnsaved();
+        syncSharedPeers(&d.file);
         toast(d.win, "deleted on disk");
         return refresh(d);
     }
@@ -4149,14 +4727,20 @@ fn checkOutside(d: *Doc) void {
         toast(d.win, "binary on disk");
         return refresh(d);
     }
+    // A change seen while Zag is in the back waits for it to come forward
+    // before asking about unsaved changes. A Dev build never asks.
+    if (d.file.ed.buf.dirty() and live_check and !background and !appActive()) return;
     const reload = if (d.file.ed.buf.dirty()) askReload(d, bytes) orelse return else true;
     const ref = pageRef(id) orelse return;
     const pg = tabPage(ref.d, ref.j);
     if (!reload) {
         pg.stamp = snapshot.stamp;
+        syncSharedPeers(pg);
         return;
     }
     pg.ed.reload(gpa, bytes) catch return;
+    // Reloading reads the indent from the text again.
+    styleEditor(pg);
     // Resolve the original page again after the modal callback, not its old slot.
     const lang = langOf(pg, pg.path orelse return);
     if (lang != pg.lang) {
@@ -4166,6 +4750,7 @@ fn checkOutside(d: *Doc) void {
     }
     pg.stamp = snapshot.stamp;
     pg.new_file = false;
+    syncSharedPeers(pg);
     toast(ref.d.win, "reloaded");
     refresh(ref.d);
 }
@@ -4246,14 +4831,23 @@ fn diffSummary(buf: []u8, mine: []const u8, disk: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "Lines {d} to {d} differ: {d} line{s} here, {d} on disk. {s}", .{ first, last, here, if (here == 1) "" else "s", there, lose }) catch lose;
 }
 
-/// The version on disk of `d`'s file, as an untitled tab in a card split off
-/// to its right (or a tab beside it when there's no room), to compare.
+/// The version on disk of `d`'s file beside it, to compare.
 fn showDiskCopy(d: *Doc, disk: []const u8) bool {
-    var ed = Editor.init(gpa, disk) catch return false;
-    styleEditor(&ed);
-    var pg: Page = .{ .ed = ed, .id = newId(), .lang = d.file.lang, .rise = true, .hand = true };
+    return compareBeside(d, disk, "on disk");
+}
+
+/// `text` as an untitled tab named for `d`'s file and `what`, in a card
+/// split off to its right (or a tab beside it when there's no room), its
+/// lines marked against the file's: `text` the old side, the file the new.
+fn compareBeside(d: *Doc, text: []const u8, what: []const u8) bool {
+    var pg: Page = .{ .ed = Editor.init(gpa, text) catch return false, .id = newId(), .lang = d.file.lang, .lang_i = d.file.lang_i, .rise = true, .hand = true };
+    styleEditor(&pg);
     const name = d.file.name();
-    pg.title_len = (std.fmt.bufPrint(&pg.title, "{s} (on disk)", .{name}) catch copyTrunc(&pg.title, name)).len;
+    pg.title_len = (std.fmt.bufPrint(&pg.title, "{s} ({s})", .{ name, what }) catch copyTrunc(&pg.title, name)).len;
+    unlinkDiff(&d.file);
+    pg.diff_peer = d.file.id;
+    pg.diff_role = .old;
+    const id = pg.id;
     const to = (if (roomFor(d, false)) splitOff(d, false, false, false) else null) orelse d;
     if (to == d) {
         // Leave the original selected, including during the pending disk decision.
@@ -4263,12 +4857,124 @@ fn showDiskCopy(d: *Doc, disk: []const u8) bool {
             return false;
         };
         objc.later(d.win.view, "saveDrafts:", null, 1);
-        refreshWin(d.win);
     } else {
         _ = putTab(to, pg, 0);
     }
+    d.file.diff_peer = id;
+    d.file.diff_role = .new;
     focus(d);
+    refreshWin(d.win);
     return true;
+}
+
+/// Stops comparing `p`, keeping nothing of the comparison.
+fn dropDiff(p: *Page) void {
+    p.diff_peer = 0;
+    p.diff_role = .none;
+    if (p.diff_res) |*r| r.deinit(gpa);
+    p.diff_res = null;
+}
+
+/// Stops comparing `p` and the page it's compared with, which redraws.
+fn unlinkDiff(p: *Page) void {
+    if (p.diff_peer != 0) if (pageRef(p.diff_peer)) |r| {
+        const q = tabPage(r.d, r.j);
+        if (q.diff_peer == p.id) {
+            dropDiff(q);
+            msg(void, r.d.win.view, "setNeedsDisplay:", .{true});
+        }
+    };
+    dropDiff(p);
+}
+
+/// Compares `old` with `new`, ending any comparison either was in.
+fn linkDiff(old: *Page, new: *Page) void {
+    unlinkDiff(old);
+    unlinkDiff(new);
+    old.diff_peer = new.id;
+    old.diff_role = .old;
+    new.diff_peer = old.id;
+    new.diff_role = .new;
+}
+
+/// The line marks of the comparison `p` is in, worked out again when either
+/// side's text changed since. Null when it isn't compared, or its partner
+/// closed, which ends the comparison.
+fn ensureDiff(p: *Page) ?*const diff.Result {
+    if (p.diff_peer == 0) return null;
+    const ref = pageRef(p.diff_peer) orelse {
+        dropDiff(p);
+        return null;
+    };
+    const q = tabPage(ref.d, ref.j);
+    if (q.diff_peer != p.id) {
+        dropDiff(p);
+        return null;
+    }
+    const old = if (p.diff_role == .old) p else q;
+    const new = if (p.diff_role == .old) q else p;
+    const va = old.ed.buf.changes;
+    const vb = new.ed.buf.changes;
+    if (p.diff_res != null and p.diff_ver_a == va and p.diff_ver_b == vb) return &p.diff_res.?;
+    const res = diff.compute(gpa, old.ed.text(), new.ed.text()) catch return if (p.diff_res) |*r| r else null;
+    if (p.diff_res) |*r| r.deinit(gpa);
+    p.diff_res = res;
+    p.diff_ver_a = va;
+    p.diff_ver_b = vb;
+    return &p.diff_res.?;
+}
+
+/// The first line of the next change on the old side after line `cur`, or
+/// the previous one before it (`back`), going round the ends; null with none.
+fn oldHunkLine(hunks: []const diff.Hunk, cur: usize, back: bool) ?usize {
+    if (hunks.len == 0) return null;
+    if (back) {
+        var i = hunks.len;
+        while (i > 0) {
+            i -= 1;
+            if (hunks[i].old_start < cur) return hunks[i].old_start;
+        }
+        return hunks[hunks.len - 1].old_start;
+    }
+    for (hunks) |h| if (h.old_start > cur) return h.old_start;
+    return hunks[0].old_start;
+}
+
+/// View > Next Change and Previous Change: the caret goes to the start of
+/// the next (or previous) changed block on this side, which flashes.
+fn diffJump(d: *Doc, back: bool) void {
+    const p = &d.file;
+    const res = ensureDiff(p) orelse return toast(d.win, "nothing to compare");
+    const b = p.ed.buf;
+    const at = b.lineOf(p.ed.cur);
+    const line = (if (p.diff_role == .old) oldHunkLine(res.hunks, at, back) else diff.nextHunkLine(res.hunks, at, back)) orelse return toast(d.win, "no changes");
+    const i = @min(line, b.lines() - 1);
+    d.mode = .edit;
+    p.ed.moveTo(b.lineStart(i), false);
+    flashStart(d);
+    flashAdd(d, b.lineStart(i), b.lineStop(i));
+    center(d);
+}
+
+/// Edit > Compare with Clipboard: the clipboard's text beside the file, compared.
+fn compareClipboard(d: *Doc) void {
+    const s = objc.utf8(msg(Id, pasteboard(), "stringForType:", .{NSPasteboardTypeString}));
+    if (s.len == 0) return toast(d.win, "the clipboard has no text");
+    if (!compareBeside(d, s, "clipboard")) toast(d.win, "couldn't compare with the clipboard");
+}
+
+/// View > Compare with Other Card: this card's file, the new side, against
+/// the next card's, the old.
+fn compareOtherCard(d: *Doc) void {
+    const o = adjacentCard(d, 1) orelse return toast(d.win, "split a card to compare");
+    linkDiff(&o.file, &d.file);
+    refresh(o);
+}
+
+/// View > Clear Comparison: this file and its partner lose their marks.
+fn clearDiff(d: *Doc) void {
+    if (d.file.diff_peer == 0) return toast(d.win, "nothing to compare");
+    unlinkDiff(&d.file);
 }
 
 /// Saving over a file another app changed since Zag read or saved it.
@@ -4426,17 +5132,19 @@ fn applySettings(old_conf: settings.Settings) void {
     side_w = conf.sidebar_width;
     if (font == null or fonts_changed) setFont();
     if (old_conf.spacing != conf.spacing) preview.fontChanged();
-    if (hidden_changed) {
-        tree.show_hidden = conf.show_hidden;
-        tree_stale = true;
-        if (root != null and !restoring) rebuildTree();
-        quick_gen +%= 1;
-        quick_hidden = !conf.show_hidden;
-        if (root) |r| for (docs.items) |d| if (d.mode == .open and !d.closing) {
-            rescanQuick(r);
+    // Show Hidden Files is one setting for every window: each reads its
+    // rows again and drops its quick open list.
+    if (hidden_changed) for (wins.items) |w| {
+        w.tree.show_hidden = conf.show_hidden;
+        w.tree_stale = true;
+        if (w.root != null and !restoring) rebuildTree(w);
+        w.quick_gen +%= 1;
+        w.quick_hidden = !conf.show_hidden;
+        if (w.root) |r| for (docs.items) |d| if (d.win == w and d.mode == .open and !d.closing) {
+            rescanQuick(w, r);
             break;
         };
-    }
+    };
     // The icons take the size and the caret and muted colors.
     for (old_themes, themes) |a, b| {
         if (old_conf.size != conf.size or !std.mem.eql(f64, &a.caret, &b.caret) or !std.mem.eql(f64, &a.muted, &b.muted)) {
@@ -4458,7 +5166,7 @@ fn applySettings(old_conf: settings.Settings) void {
     }
     for (docs.items) |d| {
         d.dark = null;
-        if (indent_changed) for (0..tabCount(d)) |j| styleEditor(&tabPage(d, j).ed);
+        if (indent_changed) for (0..tabCount(d)) |j| styleEditor(tabPage(d, j));
         // The status strip's word count may come or go.
         d.stat_at[0] = std.math.maxInt(u64);
         if (caret_changed) {
@@ -4469,9 +5177,9 @@ fn applySettings(old_conf: settings.Settings) void {
             for (0..tabCount(d)) |j| {
                 const pg = tabPage(d, j);
                 pg.sy = pg.sy / old_lh * lh;
-                // Tab width and hanging indent change where rows wrap.
-                pg.ed.buf.wraps_cols = 0;
             }
+            // Tab width and hanging indent change where rows wrap.
+            d.wraps_cols = 0;
             d.ys.snap(d.file.sy);
             d.band_on = false;
             d.snap = true;
@@ -4506,6 +5214,7 @@ fn store(opt: settings.Opt, value: []const u8) bool {
             continue;
         };
         pg.stamp = change.after.stamp;
+        syncSharedPeers(pg);
         refresh(d);
     };
     if (!merged) alert("Zag saved the setting but couldn't update every open config tab.", "Zag left those tabs' unsaved edits unchanged. Review them before saving.");
@@ -4528,7 +5237,7 @@ fn setConfLine(p: *Page, opt: settings.Opt, value: []const u8) !void {
     const grown = new.len - z;
     const cur = if (e.cur >= end) e.cur - end + grown else @min(e.cur, grown);
     const anchor = if (e.anchor >= end) e.anchor - end + grown else @min(e.anchor, grown);
-    try e.buf.replace(gpa, a, end, new[a..grown], e.cur, false);
+    try e.authored().replace(gpa, a, end, new[a..grown], e.cur, false);
     e.select(anchor, cur);
 }
 
@@ -4552,16 +5261,24 @@ fn closeWatchFd(ctx: ?*anyopaque) callconv(.c) void {
     _ = std.c.close(@intCast(@intFromPtr(ctx)));
 }
 
-/// A vnode source on `p` that runs `confChanged` on the main queue, or null.
-fn watchPath(p: [*:0]const u8) ?*anyopaque {
+const OnEvent = *const fn (?*anyopaque) callconv(.c) void;
+
+/// A vnode source on `p` that runs `on` on the main queue, or null.
+fn watchPath(p: [*:0]const u8, on: OnEvent) ?*anyopaque {
     const fd = std.c.open(p, .{ .EVTONLY = true, .CLOEXEC = true });
     if (fd < 0) return null;
+    return watchFd(fd, on);
+}
+
+/// A vnode source on `fd`, which closes it when cancelled, or null with
+/// `fd` closed.
+fn watchFd(fd: std.c.fd_t, on: OnEvent) ?*anyopaque {
     const src = dispatch_source_create(&_dispatch_source_type_vnode, @intCast(fd), vnode_events, &_dispatch_main_q) orelse {
         _ = std.c.close(fd);
         return null;
     };
     dispatch_set_context(src, @ptrFromInt(@as(usize, @intCast(fd))));
-    dispatch_source_set_event_handler_f(src, confChanged);
+    dispatch_source_set_event_handler_f(src, on);
     dispatch_source_set_cancel_handler_f(src, closeWatchFd);
     dispatch_resume(src);
     return src;
@@ -4580,12 +5297,168 @@ fn watchConf() void {
     files.makeParent(p) catch return;
     var buf: [std.c.PATH_MAX]u8 = undefined;
     const dir = std.fmt.bufPrintSentinel(&buf, "{s}", .{std.fs.path.dirname(p) orelse return}, 0) catch return;
-    conf_watch = .{ watchPath(dir), watchPath(p) };
+    conf_watch = .{ watchPath(dir, confChanged), watchPath(p, confChanged) };
 }
 
 fn confChanged(_: ?*anyopaque) callconv(.c) void {
     watchConf();
     recheckSettings();
+}
+
+// ---- open files and folders, watched ----
+
+/// At most this many files and folders are watched, one descriptor each,
+/// however many tabs and open folders there are.
+const max_watches = 64;
+
+/// A watched file or folder: its path (owned), its source, and which file
+/// it was when the watch began, so one replaced since gets a new watch.
+const Watch = struct {
+    path: [:0]u8,
+    src: *anyopaque,
+    dev: std.c.dev_t,
+    ino: std.c.ino_t,
+};
+
+var watches: std.ArrayList(Watch) = .empty;
+/// A sync of the watches waits for the end of this turn of the run loop.
+var watch_sync_due = false;
+/// A change came in and its check waits out the burst.
+var live_due = false;
+/// `checkFiles` runs for a change seen while Zag may be in the back.
+var live_check = false;
+/// A burst of changes (a checkout, a build) settles this long before one check.
+const live_delay: i64 = 150 * std.time.ns_per_ms;
+/// While a panel or alert is up, the check waits this long between tries.
+const live_retry: i64 = 500 * std.time.ns_per_ms;
+
+fn appActive() bool {
+    return msg(bool, msg(Id, objc.class("NSApplication"), "sharedApplication", .{}), "isActive", .{});
+}
+
+/// The files or folders to watch may have changed: one sync runs once
+/// this turn of the run loop is done, however many changes asked.
+fn noteWatches() void {
+    if (watch_sync_due or quitting) return;
+    watch_sync_due = true;
+    dispatch_async_f(&_dispatch_main_q, null, syncWatchesNow);
+}
+
+fn syncWatchesNow(_: ?*anyopaque) callconv(.c) void {
+    watch_sync_due = false;
+    syncWatches();
+}
+
+/// Adds `p` to `want` unless it's there already or `want` is full.
+fn wantWatch(want: *[max_watches][]const u8, n: *usize, p: []const u8) void {
+    if (n.* == want.len) return;
+    for (want[0..n.*]) |q| if (std.mem.eql(u8, q, p)) return;
+    want[n.*] = p;
+    n.* += 1;
+}
+
+/// Watches, in this order until `max_watches`: the folder of each file on
+/// show (a save that replaces the file changes its folder), each file on
+/// show (a write in place changes only the file), each window's folder,
+/// and the open folders in each sidebar. Twenty files in one folder take
+/// one watch on it. A path no longer wanted, or replaced on disk since its
+/// watch began, stops; its descriptor closes.
+fn syncWatches() void {
+    if (quitting) return stopWatches();
+    var want: [max_watches][]const u8 = undefined;
+    var n: usize = 0;
+    for (docs.items) |d| if (!d.closing) if (d.file.path) |p| wantWatch(&want, &n, std.fs.path.dirname(p) orelse "/");
+    for (docs.items) |d| if (!d.closing) if (d.file.path) |p| wantWatch(&want, &n, p);
+    for (wins.items) |w| if (w.root) |r| wantWatch(&want, &n, r);
+    for (wins.items) |w| if (w.root != null) for (w.tree.read.items) |rd| if (rd.stamp != null) wantWatch(&want, &n, rd.path);
+    var i: usize = 0;
+    while (i < watches.items.len) {
+        const wt = watches.items[i];
+        const kept = for (want[0..n]) |p| {
+            if (std.mem.eql(u8, p, wt.path)) break sameFile(wt);
+        } else false;
+        if (kept) {
+            i += 1;
+            continue;
+        }
+        endWatch(wt);
+        _ = watches.swapRemove(i);
+    }
+    for (want[0..n]) |p| {
+        const have = for (watches.items) |wt| {
+            if (std.mem.eql(u8, wt.path, p)) break true;
+        } else false;
+        if (!have) addWatch(p);
+    }
+}
+
+/// Whether `wt`'s path still names the file or folder its watch is on.
+fn sameFile(wt: Watch) bool {
+    var st: std.c.Stat = undefined;
+    if (std.c.stat(wt.path, &st) != 0) return false;
+    return st.dev == wt.dev and st.ino == wt.ino;
+}
+
+fn addWatch(p: []const u8) void {
+    watches.ensureUnusedCapacity(gpa, 1) catch return;
+    const z = gpa.dupeSentinel(u8, p, 0) catch return;
+    const fd = std.c.open(z, .{ .EVTONLY = true, .CLOEXEC = true });
+    if (fd < 0) return gpa.free(z);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) {
+        _ = std.c.close(fd);
+        return gpa.free(z);
+    }
+    const src = watchFd(fd, liveChanged) orelse return gpa.free(z);
+    watches.appendAssumeCapacity(.{ .path = z, .src = src, .dev = st.dev, .ino = st.ino });
+}
+
+/// Cancels `wt`'s source; its cancel handler closes the descriptor.
+fn endWatch(wt: Watch) void {
+    dispatch_source_cancel(wt.src);
+    dispatch_release(wt.src);
+    gpa.free(wt.path);
+}
+
+/// Ends every watch, on the way out.
+fn stopWatches() void {
+    for (watches.items) |wt| endWatch(wt);
+    watches.clearAndFree(gpa);
+}
+
+/// A watched file or folder changed. One check runs after the burst.
+fn liveChanged(_: ?*anyopaque) callconv(.c) void {
+    if (live_due or quitting) return;
+    live_due = true;
+    dispatch_after_f(dispatch_time(0, live_delay), &_dispatch_main_q, null, liveCheck);
+}
+
+/// After a burst of changes: files on show whose stamps moved reload (Zag's
+/// own saves moved theirs already, so they don't), a sidebar whose read
+/// folders changed lists them again, and a quick open on show in that
+/// window reads its folder again. A panel or alert puts it off.
+fn liveCheck(_: ?*anyopaque) callconv(.c) void {
+    live_due = false;
+    if (quitting) return;
+    if (modal) {
+        live_due = true;
+        return dispatch_after_f(dispatch_time(0, live_retry), &_dispatch_main_q, null, liveCheck);
+    }
+    live_check = true;
+    checkFiles(false);
+    live_check = false;
+    for (wins.items) |w| {
+        const r = w.root orelse continue;
+        if (w.tree.fresh()) continue;
+        rebuildTree(w);
+        for (docs.items) |d| if (d.win == w and d.mode == .open and !d.closing) {
+            bgRescanQuick(w, r, conf.show_hidden);
+            break;
+        };
+        refreshWin(w);
+        hoverNow(w);
+    }
+    syncWatches();
 }
 
 /// Applies the settings file if it changed since Zag last read or wrote it,
@@ -4685,18 +5558,22 @@ pub fn pickLook(i: usize) void {
 const max_picks = 32;
 const list_rows = 10;
 
-/// Find's match-case and whole-word rules, shared by every card and kept
-/// from one find to the next.
+/// Find's match-case, whole-word and regular-expression rules, shared by
+/// every card and kept from one find to the next.
 var find_opts: editor.SearchOpts = .{};
+
+/// Find's pills, in `tog_x` order, and what their tooltips say.
+const pill_labels = [_][]const u8{ "Aa", "\\b", ".*", "sel" };
+const pill_tips = [_][]const u8{ "Match Case ⌥⌘C", "Whole Word ⌥⌘W", "Regular Expression ⌥⌘R", "Find in Selection ⌥⌘E" };
 
 /// One undo step of a prompt field: which field, its text and its selection.
 const PromptStep = struct { which: u1, text: []u8, anc: usize, cur: usize };
 const max_steps = 100;
 
-/// Recent queries, oldest first: find's searches, replace's replacements
-/// and go to line's lines.
+/// Recent queries, oldest first: find's searches, replace's replacements,
+/// go to line's lines and Find in Folder's searches.
 const max_hist = 50;
-var hists: [3]std.ArrayList([]u8) = @splat(.empty);
+var hists: [4]std.ArrayList([]u8) = @splat(.empty);
 
 /// How long find's "wrapped" cue shows, fading in and out.
 const wrap_time = 1.2;
@@ -4709,58 +5586,116 @@ fn startPrompt(d: *Doc, m: Mode) void {
         d.win.side_key = false;
         redrawSide(d.win);
     }
+    const was = d.mode;
     d.mode = m;
     d.prompt.clearRetainingCapacity();
     d.pe = .{};
     dropSteps(&d.pundo);
     dropSteps(&d.predo);
+    // A folder search still running stops; its matches go once the panel shuts.
+    if (was == .folder_find and m != .folder_find) folderStop(d);
     switch (m) {
         .find, .replace => {
             d.which = 0;
             const e = &d.file.ed;
             const s = e.sel();
-            d.origin_sel = .{ e.anchor, e.cur };
-            d.origin_sy = d.file.sy;
-            d.stepped = false;
-            // The selection on one line, else the word at the caret, which
-            // becomes the current match, else the last search.
+            d.find_bad_regex = false;
+            // Find and replace turning into each other keep a find in the
+            // selection, its query and where it began.
             var seed: []const u8 = d.query.items;
             var from = s[0];
-            if (s[0] != s[1]) {
-                const picked = e.text()[s[0]..s[1]];
-                if (std.mem.indexOfAny(u8, picked, "\r\n") == null) seed = picked;
-            } else if (caretWord(e)) |w| {
-                seed = e.text()[w[0]..w[1]];
-                from = w[0];
-                e.select(w[0], w[1]);
+            const keep = (was == .find or was == .replace) and d.find_in_sel;
+            if (keep) {
+                from = d.origin;
+            } else {
+                d.origin_sel = .{ e.anchor, e.cur };
+                d.origin_sy = d.file.sy;
+                d.stepped = false;
+                d.find_in_sel = false;
+                d.find_range = null;
+                // The selection on one line, else the word at the caret, which
+                // becomes the current match, else the last search. A selection
+                // over several lines is where to search rather than what for.
+                if (s[0] != s[1]) {
+                    const picked = e.text()[s[0]..s[1]];
+                    if (std.mem.indexOfAny(u8, picked, "\r\n") == null) {
+                        seed = picked;
+                    } else {
+                        d.find_in_sel = true;
+                        d.find_range = s;
+                    }
+                } else if (caretWord(e)) |w| {
+                    seed = e.text()[w[0]..w[1]];
+                    from = w[0];
+                    e.select(w[0], w[1]);
+                }
             }
             d.prompt.appendSlice(gpa, seed) catch {};
             // Both fields start selected, so typing replaces them.
             d.pe.pcur = .{ d.prompt.items.len, d.with.items.len };
             d.origin = from;
+            // A find that just took a selection over several lines starts on
+            // the range's first match of the last search.
+            if (!keep and d.find_in_sel and d.prompt.items.len > 0 and (e.findInRange(gpa, d.prompt.items, from, false, find_opts, findRange(d)) catch false)) center(d);
             countFound(d);
+        },
+        .folder_find => {
+            const root = folderRoot(d) orelse {
+                d.mode = .edit;
+                toast(d.win, "open a folder first (⌘O)");
+                return refresh(d);
+            };
+            d.palette = false;
+            d.list_kind = .folder;
+            d.pick = 0;
+            d.plist.snap(0);
+            folderReset(d);
+            // The selection on one line, else the last folder search, selected.
+            const e = &d.file.ed;
+            const s = e.sel();
+            const last = hists[3].items;
+            const picked = e.text()[s[0]..s[1]];
+            const seed = if (s[0] != s[1] and std.mem.indexOfAny(u8, picked, "\r\n") == null) picked else if (last.len > 0) last[last.len - 1] else "";
+            d.prompt.appendSlice(gpa, seed) catch {};
+            d.pe.pcur[0] = d.prompt.items.len;
+            folderStart(d, root);
+            folderSearch(d);
+        },
+        .symbol => {
+            const e = &d.file.ed;
+            d.origin_sel = .{ e.anchor, e.cur };
+            d.origin_sy = d.file.sy;
+            d.stepped = false;
+            d.palette = false;
+            d.list_kind = .symbols;
+            symScan(d);
+            symFilter(d);
+            d.plist.snap(d.plist.to);
         },
         .open => {
             d.palette = false;
+            d.list_kind = .picks;
             // Without a folder, quick open lists the folder of the file on screen.
-            const r = root orelse blk: {
+            const w = d.win;
+            const r = w.root orelse blk: {
                 const p = d.file.path orelse {
                     d.mode = .edit;
-                    toast(d.win, "open a folder first (⌘O)");
+                    toast(w, "open a folder first (⌘O)");
                     return refresh(d);
                 };
-                setRoot(gpa.dupe(u8, std.fs.path.dirname(p) orelse "/") catch return);
-                break :blk root.?;
+                setRoot(w, gpa.dupe(u8, std.fs.path.dirname(p) orelse "/") catch return);
+                break :blk w.root.?;
             };
-            if (quick_root != null and std.mem.eql(u8, quick_root.?, r) and quick_hidden == conf.show_hidden and (quick != null or quick_busy)) {
+            if (w.quick_root != null and std.mem.eql(u8, w.quick_root.?, r) and w.quick_hidden == conf.show_hidden and (w.quick != null or w.quick_busy)) {
                 pickFiles(d, true);
-                bgRescanQuick(r, conf.show_hidden);
+                bgRescanQuick(w, r, conf.show_hidden);
             } else {
-                rescanQuick(r);
+                rescanQuick(w, r);
             }
         },
         .command => {
             d.palette = true;
+            d.list_kind = .picks;
             listCommands(d);
         },
         else => {},
@@ -4777,9 +5712,8 @@ fn wordByte(c: u8) bool {
 
 /// The word the caret is in or just after, for find's prefill.
 fn caretWord(e: *const Editor) ?[2]usize {
-    const t = e.text();
     for ([_]usize{ e.cur, e.cur -| 1 }) |p| {
-        if (p >= t.len or !wordByte(t[p])) continue;
+        if (p >= e.len() or !wordByte(e.buf.byteAt(p))) continue;
         const w = e.wordAt(p) orelse continue;
         if (w[0] < w[1]) return w;
     }
@@ -4789,7 +5723,7 @@ fn caretWord(e: *const Editor) ?[2]usize {
 /// The names quick open or the palette picks from, while it's open.
 fn listing(d: *const Doc) ?[]const []const u8 {
     return switch (d.mode) {
-        .open => if (quick) |*l| l.paths.items else &.{},
+        .open => if (d.win.quick) |*l| l.paths.items else &.{},
         .command => cmd_names.items,
         else => null,
     };
@@ -4799,7 +5733,7 @@ fn pickFiles(d: *Doc, fresh: bool) void {
     const names = listing(d) orelse return;
     // Rows that change under the typing crossfade from the last picks.
     d.prev_picks = d.picks;
-    const live = d.pick_live and !fresh and !(d.mode == .open and quick == null);
+    const live = d.pick_live and !fresh and !(d.mode == .open and d.win.quick == null);
     d.prev_n = if (live) d.npicks else 0;
     d.prev_none = live and d.npicks == 0;
     d.pick_t0 = CACurrentMediaTime();
@@ -4825,7 +5759,7 @@ fn quickBoosts(d: *const Doc, out: []finder.Boost, q: []const u8) []const finder
         if (n == out.len) return out[0..n];
         const p = objc.utf8(msg(Id, recent, "objectAtIndex:", .{i}));
         if (std.mem.eql(u8, p, here)) continue;
-        const rel = relOf(p) orelse continue;
+        const rel = relOf(d.win, p) orelse continue;
         out[n] = .{ .path = rel, .amount = if (empty) 4000 - @as(i32, @intCast(@min(i, 30))) * 100 else 256 };
         n += 1;
     }
@@ -4835,7 +5769,7 @@ fn quickBoosts(d: *const Doc, out: []finder.Boost, q: []const u8) []const finder
             if (n == out.len) return out[0..n];
             const p = tabPage(o, j).path orelse continue;
             if (std.mem.eql(u8, p, here)) continue;
-            const rel = relOf(p) orelse continue;
+            const rel = relOf(d.win, p) orelse continue;
             out[n] = .{ .path = rel, .amount = if (empty) 5000 else 384 };
             n += 1;
         }
@@ -5003,9 +5937,20 @@ fn runCommand(_: Id, _: Sel, it: Id) callconv(.c) void {
 
 fn countFound(d: *Doc) void {
     const t = d.file.ed.text();
-    const q = d.prompt.items;
-    d.found = editor.countMatches(t, q, d.file.ed.sel()[0], find_opts);
+    d.find_bad_regex = false;
+    d.found = editor.countMatchesInRange(gpa, t, d.prompt.items, d.file.ed.sel()[0], find_opts, findRange(d)) catch |err| bad: {
+        d.find_bad_regex = err == error.InvalidPattern;
+        break :bad .{ 0, 0 };
+    };
     d.found[0] += 1;
+}
+
+/// The range find keeps to while it's in the selection, inside the text.
+fn findRange(d: *const Doc) ?[2]usize {
+    if (!d.find_in_sel) return null;
+    const r = d.find_range orelse return null;
+    const n = d.file.ed.len();
+    return .{ @min(r[0], n), @min(r[1], n) };
 }
 
 /// "3 of 12" for a full count; past `count_cap`, "3 of 10000+", or
@@ -5129,12 +6074,14 @@ fn promptChanged(d: *Doc) void {
         .find, .replace => if (fieldIndex(d) == 0) {
             d.stepped = false;
             const e = &d.file.ed;
-            if (!e.find(d.prompt.items, d.origin, false, find_opts)) e.select(d.origin, d.origin);
+            if (!(e.findInRange(gpa, d.prompt.items, d.origin, false, find_opts, findRange(d)) catch false)) e.select(d.origin, d.origin);
             remember(d);
             countFound(d);
             center(d);
         },
         .open, .command => pickFiles(d, false),
+        .folder_find => folderSearch(d),
+        .symbol => symFilter(d),
         else => {},
     }
 }
@@ -5152,6 +6099,7 @@ fn histOf(d: *const Doc) ?usize {
         .find => 0,
         .replace => @as(usize, fieldIndex(d)),
         .line => 2,
+        .folder_find => 3,
         else => null,
     };
 }
@@ -5180,6 +6128,7 @@ fn noteQueries(d: *Doc) void {
             noteQuery(1, d.with.items);
         },
         .line => noteQuery(2, d.prompt.items),
+        .folder_find => noteQuery(3, d.prompt.items),
         else => {},
     }
 }
@@ -5245,6 +6194,8 @@ fn accept(d: *Doc) void {
             center(d);
         },
         .open => openPick(d, .here),
+        .folder_find => openFolderMatch(d, .here),
+        .symbol => symJump(d),
         .command => {
             if (d.pick >= d.npicks or d.picks[d.pick] >= cmds.items.len) return;
             const c = cmds.items[d.picks[d.pick]];
@@ -5258,12 +6209,19 @@ fn accept(d: *Doc) void {
             d.stepped = true;
             const e = &d.file.ed;
             const s = e.sel();
-            const with = d.with.items;
-            const replaced = e.replaceOne(gpa, q, with, find_opts) catch false;
-            // Each replacement flashes where it went in.
+            const len0 = e.len();
+            const replaced = e.replaceOneWith(gpa, q, d.with.items, find_opts) catch false;
+            // Each replacement flashes where it went in, and a find in the
+            // selection stretches its range to the new text.
             if (replaced) {
                 flashStart(d);
-                flashAdd(d, s[0], s[0] + with.len);
+                flashAdd(d, s[0], e.cur);
+                if (d.find_range) |*r| {
+                    const n = e.len();
+                    const grown = @as(isize, @intCast(r[1])) + @as(isize, @intCast(n)) - @as(isize, @intCast(len0));
+                    r[1] = @min(@as(usize, @intCast(@max(grown, 0))), n);
+                    r[0] = @min(r[0], r[1]);
+                }
             }
             _ = findStep(d, q, if (replaced) e.cur else s[0], false);
             countFound(d);
@@ -5277,7 +6235,7 @@ fn accept(d: *Doc) void {
 /// caret's line, or `+N` and `-N` lines from the caret's, each with an
 /// optional `:column`. Lines and columns count from 1 and stop at the ends.
 fn lineTarget(d: *Doc, q: []const u8) ?usize {
-    const b = &d.file.ed.buf;
+    const b = d.file.ed.buf;
     var it = std.mem.splitScalar(u8, std.mem.trim(u8, q, " "), ':');
     const row_s = it.next() orelse return null;
     const col_s = it.next();
@@ -5308,10 +6266,18 @@ fn replaceAll(d: *Doc) void {
     remember(d);
     var spots: [max_flash][2]usize = undefined;
     const q = d.prompt.items;
-    const n = d.file.ed.replaceAll(gpa, q, d.with.items, &spots, find_opts) catch 0;
+    const e = &d.file.ed;
+    // A query that doesn't compile shakes the prompt, which stays open.
+    const n = e.replaceAllInRange(gpa, q, d.with.items, &spots, find_opts, findRange(d)) catch {
+        d.shake_t0 = CACurrentMediaTime();
+        haptic(.level);
+        return;
+    };
     if (n > 0) {
         flashStart(d);
         for (spots[0..@min(n, spots.len)]) |sp| flashAdd(d, sp[0], sp[1]);
+        // The range covers the replaced text now, as the selection does.
+        if (d.find_range != null) d.find_range = e.sel();
     }
     d.mode = .edit;
     var buf: [64]u8 = undefined;
@@ -5324,7 +6290,10 @@ fn replaceAll(d: *Doc) void {
 /// and with it closed a note says where to. False when there's none.
 fn findStep(d: *Doc, q: []const u8, from: usize, back: bool) bool {
     const e = &d.file.ed;
-    if (!e.find(q, from, back, find_opts)) return false;
+    // Find in the selection keeps to it while the prompt is open; ⌘G after
+    // it closes searches the whole file.
+    const range = if (d.mode == .find or d.mode == .replace) findRange(d) else null;
+    if (!(e.findInRange(gpa, q, from, back, find_opts, range) catch false)) return false;
     d.jumped = true;
     const p = e.sel()[0];
     if (if (back) p >= from else p < from) {
@@ -5357,10 +6326,12 @@ fn shiftHeld() bool {
 /// scroll back as they were, unless Return or ⌘G stepped to a match.
 fn cancelPrompt(d: *Doc) void {
     noteQueries(d);
-    const finding = d.mode == .find or d.mode == .replace;
+    const was = d.mode;
     d.mode = .edit;
-    if (!finding or d.stepped) return;
-    const n = d.file.ed.text().len;
+    if (was == .folder_find) folderStop(d);
+    const restores = was == .find or was == .replace or was == .symbol;
+    if (!restores or d.stepped) return;
+    const n = d.file.ed.len();
     d.file.ed.select(@min(d.origin_sel[0], n), @min(d.origin_sel[1], n));
     d.file.sy = d.origin_sy;
     if (!clampScroll(d)) return;
@@ -5368,19 +6339,23 @@ fn cancelPrompt(d: *Doc) void {
 
 const OpenHow = enum { here, tab, split };
 
+/// Opens `path` in a new card split off `d`, or a tab when there's no room
+/// for one. A file a card already shows opens there a second time, live.
 fn placeBeside(d: *Doc, path: [:0]const u8) void {
     const zone: Zone = if (roomFor(d, false)) .right else if (roomFor(d, true)) .bottom else .tabs;
-    placeFile(d.win, path, .{ .card = d, .zone = zone, .k = d.at + 1 });
+    const dr: Drop = .{ .card = d, .zone = zone, .k = d.at + 1 };
+    if (splitZone(zone)) if (holder(path)) |h| return mirrorAt(tabPage(h.d, h.j), dr);
+    placeFile(d.win, path, dr);
 }
 
 /// Opens quick open's pick: Return the usual way, ⌘Return in a new tab
 /// of this card, ⌥Return in a new card split off this one.
 fn openPick(d: *Doc, how: OpenHow) void {
     if (d.mode != .open or d.npicks == 0) return;
-    const paths = (quick orelse return).paths.items;
+    const paths = (d.win.quick orelse return).paths.items;
     if (d.picks[d.pick] >= paths.len) return;
     var buf: [std.c.PATH_MAX]u8 = undefined;
-    const path = joinPath(&buf, root orelse return, paths[d.picks[d.pick]]) orelse return;
+    const path = joinPath(&buf, d.win.root orelse return, paths[d.picks[d.pick]]) orelse return;
     d.mode = .edit;
     switch (how) {
         .here => {
@@ -5391,27 +6366,66 @@ fn openPick(d: *Doc, how: OpenHow) void {
     }
 }
 
-/// Flips find's match case (0) or whole word (1) for every find, and
-/// searches each open find again from where it began.
-fn toggleFind(d: *Doc, which: u1) void {
-    if (which == 0) {
-        find_opts.case_mode = if (find_opts.case_mode == .sensitive) .smart else .sensitive;
-    } else find_opts.whole_word = !find_opts.whole_word;
+/// Flips one of find's pills: match case (0), whole word (1) or regular
+/// expression (2) for every find and folder search, each of which searches
+/// again; or in selection (3) for this find only.
+fn toggleFind(d: *Doc, which: u2) void {
+    switch (which) {
+        0 => find_opts.case_mode = if (find_opts.case_mode == .sensitive) .smart else .sensitive,
+        1 => find_opts.whole_word = !find_opts.whole_word,
+        2 => find_opts.regex = !find_opts.regex,
+        3 => return toggleSel(d),
+    }
     for (docs.items) |o| {
-        if (o.mode != .find and o.mode != .replace) continue;
-        const e = &o.file.ed;
-        if (o.prompt.items.len > 0 and !e.find(o.prompt.items, o.origin, false, find_opts)) e.select(o.origin, o.origin);
-        countFound(o);
-        if (o == d) center(o);
+        switch (o.mode) {
+            .find, .replace => {
+                refind(o);
+                if (o == d) center(o);
+            },
+            .folder_find => if (which < 2) folderSearch(o),
+            else => continue,
+        }
         refresh(o);
     }
 }
 
+/// Searches an open find again from where it began, after its rules changed.
+fn refind(o: *Doc) void {
+    const e = &o.file.ed;
+    if (o.prompt.items.len > 0 and !(e.findInRange(gpa, o.prompt.items, o.origin, false, find_opts, findRange(o)) catch false)) e.select(o.origin, o.origin);
+    countFound(o);
+}
+
+/// ⌥⌘E: find keeps to the selection it opened on, else the one on show,
+/// or goes back to the whole file. With nothing selected the prompt shakes.
+fn toggleSel(d: *Doc) void {
+    if (d.mode != .find and d.mode != .replace) return;
+    if (d.find_in_sel) {
+        d.find_in_sel = false;
+        d.find_range = null;
+    } else {
+        const o = d.origin_sel;
+        const s = d.file.ed.sel();
+        const r: [2]usize = if (o[0] != o[1]) .{ @min(o[0], o[1]), @max(o[0], o[1]) } else if (s[0] != s[1]) s else {
+            d.shake_t0 = CACurrentMediaTime();
+            haptic(.level);
+            return refresh(d);
+        };
+        d.find_in_sel = true;
+        d.find_range = r;
+        d.origin = r[0];
+    }
+    refind(d);
+    center(d);
+    refresh(d);
+}
+
 /// Moves the list's pick by `by` rows, stopping at its ends.
 fn pickStep(d: *Doc, by: isize) void {
-    if (d.npicks == 0) return;
+    const n = listN(d);
+    if (n == 0) return;
     const to = @as(isize, @intCast(d.pick)) + by;
-    d.pick = @intCast(std.math.clamp(to, 0, @as(isize, @intCast(d.npicks - 1))));
+    d.pick = @intCast(std.math.clamp(to, 0, @as(isize, @intCast(n - 1))));
     showPick(d);
 }
 
@@ -5453,7 +6467,7 @@ fn fieldByte(d: *const Doc, i: u1, x: f64) usize {
 /// places the caret (⇧ extends), a double-click takes a word and a triple
 /// the whole field. A drag from there selects (`promptDrag`).
 fn promptDown(d: *Doc, p: Point, ev: Id) void {
-    if (d.mode == .find or d.mode == .replace) for (d.tog_x, 0..) |t, k| {
+    if (d.mode == .find or d.mode == .replace or d.mode == .folder_find) for (d.tog_x, 0..) |t, k| {
         if (t[1] > 0 and p.x >= t[0] - 2 and p.x < t[0] + t[1] + 2) return toggleFind(d, @intCast(k));
     };
     if (d.mode == .replace) d.which = if (p.x >= d.pfx[1] - 3 * cw) 1 else 0;
@@ -5518,6 +6532,7 @@ fn promptCommand(d: *Doc, name: []const u8, extend: bool) void {
     if (is(name, "insertNewlineIgnoringFieldEditor")) return switch (d.mode) {
         .replace => replaceAll(d),
         .open => openPick(d, .split),
+        .folder_find => openFolderMatch(d, .split),
         else => accept(d),
     };
     if (is(name, "cancelOperation")) return cancelPrompt(d);
@@ -5527,7 +6542,7 @@ fn promptCommand(d: *Doc, name: []const u8, extend: bool) void {
         d.pe.hist_at = null;
         return;
     }
-    if (listing(d) != null) {
+    if (hasList(d)) {
         const by: ?isize = if (is(name, "moveUp")) -1 else if (is(name, "moveDown")) 1 else if (is(name, "pageUp") or is(name, "scrollPageUp")) -list_rows else if (is(name, "pageDown") or is(name, "scrollPageDown")) list_rows else null;
         if (by) |n| return pickStep(d, n);
     } else if (is(name, "moveUp") or is(name, "moveDown")) return stepQuery(d, is(name, "moveUp"));
@@ -5568,6 +6583,569 @@ fn is(name: []const u8, comptime want: []const u8) bool {
     return std.mem.eql(u8, name, want);
 }
 
+// ---- prompt lists ----
+
+/// Whether the prompt shows a list under it: quick open, the palette, Find
+/// in Folder's matches or the file's symbols.
+fn hasList(d: *const Doc) bool {
+    return switch (d.mode) {
+        .open, .command, .folder_find, .symbol => true,
+        else => false,
+    };
+}
+
+/// How many rows the list holds, also while it slides shut.
+fn listN(d: *const Doc) usize {
+    return switch (d.list_kind) {
+        .picks => d.npicks,
+        .folder => if (d.folder_res) |*r| r.matches.items.len else 0,
+        .symbols => d.sym_picks.items.len,
+    };
+}
+
+/// What row `i` shows: an index into the names, the matches or the symbols.
+fn listItem(d: *const Doc, i: usize) usize {
+    return switch (d.list_kind) {
+        .picks => d.picks[i],
+        .folder => i,
+        .symbols => d.sym_picks.items[i],
+    };
+}
+
+/// The list's one row when it has nothing to show.
+fn emptyRow(d: *const Doc) []const u8 {
+    return switch (d.list_kind) {
+        .picks => if (!d.palette and d.win.quick_busy) "Scanning files…" else if (!d.palette and d.win.quick == null) "Couldn't load files" else "No matches",
+        .folder => if (d.folder_failed) "Couldn't read the folder" else if (folderBusy(d)) "Searching…" else if (d.prompt.items.len == 0) "Type to search the folder" else "No matches",
+        .symbols => if (d.syms.items.len == 0) "No symbols" else "No matches",
+    };
+}
+
+// ---- find in folder ----
+
+/// A folder's files for Find in Folder, read each time it opens. Its card
+/// and every search still running hold a reference, counted on the main
+/// thread only.
+const FolderList = struct {
+    refs: u32 = 1,
+    root: [:0]u8,
+    files: finder.Files,
+
+    fn release(l: *FolderList) void {
+        l.refs -= 1;
+        if (l.refs > 0) return;
+        l.files.deinit();
+        gpa.free(l.root);
+        gpa.destroy(l);
+    }
+};
+
+/// A scan of the folder for Find in Folder, off the main thread.
+const FolderScan = struct {
+    root: [:0]u8,
+    hidden: bool,
+    list: ?*FolderList = null,
+};
+
+/// One search of the folder's files, off the main thread. Its card moves
+/// `gen` off 1 to stop it before the next file: a new query, a flipped
+/// pill, Escape or the card closing. A search its card no longer points
+/// at is dropped when it comes back.
+const FolderSearch = struct {
+    list: *FolderList,
+    query: []u8,
+    opts: finder.SearchOpts,
+    gen: std.atomic.Value(u64) = .init(1),
+    result: ?finder.SearchResult = null,
+};
+
+/// The folder Find in Folder searches: the window's, else the folder of the
+/// file on show.
+fn folderRoot(d: *const Doc) ?[]const u8 {
+    if (d.win.root) |r| return r;
+    return std.fs.path.dirname(d.file.path orelse return null);
+}
+
+fn folderBusy(d: *const Doc) bool {
+    return d.folder_job != null or d.folder_scan != null;
+}
+
+/// Gets the folder's files: a copy of quick open's list when it was read
+/// from the same folder, else a scan off the main thread.
+fn folderStart(d: *Doc, root: []const u8) void {
+    const w = d.win;
+    const same = if (w.quick_root) |qr| std.mem.eql(u8, qr, root) and w.quick_hidden == conf.show_hidden else false;
+    if (same) if (w.quick) |*q| {
+        d.folder_list = copyList(q, root);
+        if (d.folder_list != null) return;
+    };
+    const job = gpa.create(FolderScan) catch {
+        d.folder_failed = true;
+        return;
+    };
+    job.* = .{ .root = gpa.dupeSentinel(u8, root, 0) catch {
+        gpa.destroy(job);
+        d.folder_failed = true;
+        return;
+    }, .hidden = conf.show_hidden };
+    d.folder_scan = job;
+    dispatch_async_f(dispatch_get_global_queue(0, 0), job, folderScanWork);
+}
+
+fn copyList(src: *const finder.Files, root: []const u8) ?*FolderList {
+    const l = gpa.create(FolderList) catch return null;
+    l.* = .{ .root = gpa.dupeSentinel(u8, root, 0) catch {
+        gpa.destroy(l);
+        return null;
+    }, .files = .{ .gpa = gpa, .arena = .init(gpa) } };
+    const a = l.files.arena.allocator();
+    l.files.paths.ensureTotalCapacity(gpa, src.paths.items.len) catch {
+        l.release();
+        return null;
+    };
+    for (src.paths.items) |p| l.files.paths.appendAssumeCapacity(a.dupe(u8, p) catch {
+        l.release();
+        return null;
+    });
+    return l;
+}
+
+fn folderScanWork(ctx: ?*anyopaque) callconv(.c) void {
+    const job: *FolderScan = @ptrCast(@alignCast(ctx orelse return));
+    job.list = scanList(job.root, job.hidden);
+    dispatch_async_f(&_dispatch_main_q, job, folderScanDone);
+}
+
+fn scanList(root: [:0]const u8, hidden: bool) ?*FolderList {
+    const l = gpa.create(FolderList) catch return null;
+    const own = gpa.dupeSentinel(u8, root, 0) catch {
+        gpa.destroy(l);
+        return null;
+    };
+    l.* = .{ .root = own, .files = finder.scan(gpa, root, hidden) catch {
+        gpa.free(own);
+        gpa.destroy(l);
+        return null;
+    } };
+    return l;
+}
+
+/// The scan came back: the card still waiting for it searches the list.
+fn folderScanDone(ctx: ?*anyopaque) callconv(.c) void {
+    const job: *FolderScan = @ptrCast(@alignCast(ctx orelse return));
+    defer {
+        if (job.list) |l| l.release();
+        gpa.free(job.root);
+        gpa.destroy(job);
+    }
+    for (docs.items) |d| if (d.folder_scan == job) {
+        d.folder_scan = null;
+        if (job.list) |l| {
+            d.folder_list = l;
+            job.list = null;
+            folderSearch(d);
+        } else d.folder_failed = true;
+        return refresh(d);
+    };
+}
+
+/// Searches the folder for the prompt's query, stopping the search before.
+/// The last matches stay on show until the new ones come back.
+fn folderSearch(d: *Doc) void {
+    folderStop(d);
+    const list = d.folder_list orelse return;
+    d.folder_failed = false;
+    const q = d.prompt.items;
+    if (q.len == 0) return folderDrop(d);
+    const job = gpa.create(FolderSearch) catch return;
+    job.* = .{
+        .list = list,
+        .query = gpa.dupe(u8, q) catch {
+            gpa.destroy(job);
+            return;
+        },
+        .opts = .{ .case_sensitive = find_opts.case_mode == .sensitive, .whole_word = find_opts.whole_word },
+    };
+    list.refs += 1;
+    d.folder_job = job;
+    dispatch_async_f(dispatch_get_global_queue(0, 0), job, folderWork);
+}
+
+fn folderWork(ctx: ?*anyopaque) callconv(.c) void {
+    const job: *FolderSearch = @ptrCast(@alignCast(ctx orelse return));
+    job.result = finder.searchFiles(gpa, job.list.root, job.list.files.paths.items, job.query, job.opts, &job.gen, 1) catch null;
+    dispatch_async_f(&_dispatch_main_q, job, folderDone);
+}
+
+/// A search came back: the card still waiting for it shows its matches.
+fn folderDone(ctx: ?*anyopaque) callconv(.c) void {
+    const job: *FolderSearch = @ptrCast(@alignCast(ctx orelse return));
+    defer {
+        if (job.result) |*r| r.deinit();
+        job.list.release();
+        gpa.free(job.query);
+        gpa.destroy(job);
+    }
+    for (docs.items) |d| if (d.folder_job == job) {
+        d.folder_job = null;
+        folderDrop(d);
+        const res = job.result orelse {
+            d.folder_failed = true;
+            return refresh(d);
+        };
+        d.folder_res = res;
+        d.folder_failed = false;
+        job.result = null;
+        d.folder_res_list = job.list;
+        job.list.refs += 1;
+        d.pick = 0;
+        d.plist.snap(0);
+        d.rows_t0 = CACurrentMediaTime();
+        return refresh(d);
+    };
+}
+
+/// Stops the folder search running for `d`, if any.
+fn folderStop(d: *Doc) void {
+    const job = d.folder_job orelse return;
+    job.gen.store(0, .release);
+    d.folder_job = null;
+}
+
+/// Frees the matches on show.
+fn folderDrop(d: *Doc) void {
+    if (d.folder_res) |*r| r.deinit();
+    d.folder_res = null;
+    if (d.folder_res_list) |l| l.release();
+    d.folder_res_list = null;
+}
+
+/// Ends Find in Folder: its search stops, a scan's list is dropped when it
+/// comes back, and the matches and the file list go.
+fn folderReset(d: *Doc) void {
+    folderStop(d);
+    d.folder_scan = null;
+    folderDrop(d);
+    if (d.folder_list) |l| l.release();
+    d.folder_list = null;
+    d.folder_failed = false;
+}
+
+/// "120 matches in 14 files" once a search is back.
+fn folderTally(d: *const Doc, buf: []u8) []const u8 {
+    if (d.folder_failed) return "couldn't read the folder";
+    if (folderBusy(d)) return "searching…";
+    const r = d.folder_res orelse return "";
+    const n = r.matches.items.len;
+    if (n == 0) return "no matches";
+    var g: [32]u8 = undefined;
+    return std.fmt.bufPrint(buf, "{s}{s} match{s} in {d} file{s}", .{ grouped(&g, n), if (r.capped) "+" else "", if (n == 1 and !r.capped) "" else "es", r.files_matched, if (r.files_matched == 1) "" else "s" }) catch "";
+}
+
+/// Opens Find in Folder's pick: Return in this card, ⌘Return in a new tab
+/// of it, ⌥Return in a new card split off it. The match comes into view
+/// selected and flashes.
+fn openFolderMatch(d: *Doc, how: OpenHow) void {
+    if (d.mode != .folder_find) return;
+    const res = d.folder_res orelse return;
+    const list = d.folder_res_list orelse return;
+    if (d.pick >= res.matches.items.len) return;
+    const m = res.matches.items[d.pick];
+    var buf: [std.c.PATH_MAX]u8 = undefined;
+    const path = joinPath(&buf, list.root, list.files.paths.items[m.file_index]) orelse return;
+    noteQueries(d);
+    folderStop(d);
+    d.mode = .edit;
+    switch (how) {
+        .here => if (!open(path, d)) return,
+        .tab => placeFile(d.win, path, .{ .card = d, .zone = .tabs, .k = d.at + 1 }),
+        .split => placeBeside(d, path),
+    }
+    const abs = files.absolute(gpa, path) catch return;
+    defer gpa.free(abs);
+    const t = shownIn(d.win, abs) orelse return;
+    const e = &t.file.ed;
+    const lo = @min(@as(usize, m.offset), e.len());
+    const hi = @min(lo + m.len, e.len());
+    e.select(lo, hi);
+    t.jumped = true;
+    center(t);
+    flashStart(t);
+    flashAdd(t, lo, hi);
+    refresh(t);
+}
+
+/// The card showing file `abs`: `w`'s focused one, else the first that has it on show.
+fn shownIn(w: *Win, abs: []const u8) ?*Doc {
+    if (w.focus.file.path) |p| if (std.mem.eql(u8, p, abs)) return w.focus;
+    const h = holder(abs) orelse return null;
+    return if (h.j == h.d.at) h.d else null;
+}
+
+/// A Find in Folder row: the file's icon, its path and line in the small
+/// muted face, then the line itself with the match in the accent.
+fn folderRow(ctx: Id, d: *const Doc, th: *const Theme, p: usize, left: f64, right: f64, y: f64, a: f64) void {
+    const res = if (d.folder_res) |*r| r else return;
+    const list = d.folder_res_list orelse return;
+    if (p >= res.matches.items.len) return;
+    const m = res.matches.items[p];
+    const path = list.files.paths.items[m.file_index];
+    const slash = if (std.mem.lastIndexOfScalar(u8, path, '/')) |j| j + 1 else 0;
+    const s = 16.0;
+    gfx.tileA(ctx, iconFor(path[slash..]), left, @round(y + (prow - s) / 2), s, a);
+    var x = left + s + 8;
+    if (right - x < 8) return;
+    var lb: [1100]u8 = undefined;
+    const where = std.fmt.bufPrint(&lb, "{s}:{d}", .{ path, @as(u64, m.line) + 1 }) catch path;
+    const wl = rowLine(where, panel_small, @min((right - x) * 0.45, 360), true);
+    paintLine(ctx, wl.line, mixRgb(th.panel, th.muted, a), 1, x, y + panel_small_base);
+    x += wl.w + 10;
+    if (right - x < 8) return;
+    const pv = m.preview;
+    var bits: MatchBits = .empty;
+    const lo = @min(@as(usize, m.preview_match_start), pv.len);
+    const hi = @min(lo + m.len, pv.len, MatchBits.bit_length);
+    if (lo < hi) bits.setRangeValue(.{ .start = lo, .end = hi }, true);
+    const nl = rowLine(pv, panel_font, right - x, false);
+    paintLine(ctx, nl.line, mixRgb(th.panel, th.fg, a), 1, x, y + panel_base);
+    markMatches(ctx, nl, pv, &bits, 0, mixRgb(th.panel, th.caret, a), x, y + panel_base);
+}
+
+// ---- jump to symbol ----
+
+/// Lists the file's symbols. Their names are copied, so the list stays good
+/// while its panel slides shut over text that may have changed.
+fn symScan(d: *Doc) void {
+    symReset(d);
+    const lang_name = if (d.file.lang_i) |i| syntax.languages[i].name else syntax.nameOf(d.file.lang);
+    symbols.scan(gpa, d.file.ed.text(), d.file.lang, lang_name, &d.syms) catch {};
+    const a = d.sym_names.allocator();
+    for (d.syms.items) |*s| s.name = a.dupe(u8, s.name) catch "";
+}
+
+fn symReset(d: *Doc) void {
+    d.syms.clearRetainingCapacity();
+    d.sym_picks.clearRetainingCapacity();
+    _ = d.sym_names.reset(.free_all);
+}
+
+/// Picks the symbols the query matches, best first; with no query, every
+/// symbol in the file's order, the last one at or above the caret picked.
+fn symFilter(d: *Doc) void {
+    d.sym_picks.clearRetainingCapacity();
+    d.pick = 0;
+    d.plist.snap(0);
+    const syms = d.syms.items;
+    const q = std.mem.trim(u8, d.prompt.items, " ");
+    if (q.len == 0) {
+        d.sym_picks.ensureTotalCapacity(gpa, syms.len) catch return;
+        const line = d.file.ed.buf.lineOf(d.file.ed.cur);
+        var near: ?usize = null;
+        for (syms, 0..) |s, i| {
+            d.sym_picks.appendAssumeCapacity(i);
+            if (s.line <= line and (near == null or s.line >= syms[near.?].line)) near = i;
+        }
+        d.pick = near orelse 0;
+        return showPick(d);
+    }
+    const Ranked = struct { i: usize, score: i32 };
+    var ranked: std.ArrayList(Ranked) = .empty;
+    defer ranked.deinit(gpa);
+    for (syms, 0..) |s, i| if (finder.score(s.name, q)) |sc| ranked.append(gpa, .{ .i = i, .score = sc }) catch return;
+    // A stable sort keeps equal scores in the file's order.
+    std.mem.sort(Ranked, ranked.items, {}, struct {
+        fn better(_: void, x: Ranked, y: Ranked) bool {
+            return x.score > y.score;
+        }
+    }.better);
+    d.sym_picks.ensureTotalCapacity(gpa, ranked.items.len) catch return;
+    for (ranked.items) |r| d.sym_picks.appendAssumeCapacity(r.i);
+}
+
+/// Return in Jump to Symbol: the caret goes to the picked symbol, whose line
+/// comes to the middle and flashes.
+fn symJump(d: *Doc) void {
+    if (d.pick >= d.sym_picks.items.len) return;
+    const s = d.syms.items[d.sym_picks.items[d.pick]];
+    d.mode = .edit;
+    const e = &d.file.ed;
+    const at = @min(@as(usize, s.offset), e.len());
+    e.select(at, at);
+    const row = e.buf.lineOf(at);
+    flashStart(d);
+    flashAdd(d, e.buf.lineStart(row), e.buf.lineStop(row));
+    center(d);
+}
+
+/// "3 of 42 symbols", or of the matches while typing narrows the list.
+fn symTally(d: *const Doc, buf: []u8) []const u8 {
+    const all = d.syms.items.len;
+    if (all == 0) return "no symbols";
+    const n = d.sym_picks.items.len;
+    if (n == 0) return "no matches";
+    var g: [32]u8 = undefined;
+    return std.fmt.bufPrint(buf, "{d} of {s} {s}", .{ d.pick + 1, grouped(&g, n), if (n < all) "matches" else if (all == 1) "symbol" else "symbols" }) catch "";
+}
+
+/// Width of a symbol row's kind badge.
+const badge_w = 18.0;
+
+/// A Jump to Symbol row: a badge for its kind, the name indented by its
+/// depth with the letters the query matched in the accent, and its line
+/// flush right.
+fn symbolRow(ctx: Id, d: *const Doc, th: *const Theme, p: usize, left: f64, right: f64, y: f64, a: f64) void {
+    if (p >= d.syms.items.len) return;
+    const s = d.syms.items[p];
+    const dim = mixRgb(th.panel, th.muted, a);
+    var lb: [32]u8 = undefined;
+    const ll = rowLine(std.fmt.bufPrint(&lb, "Ln {d}", .{@as(u64, s.line) + 1}) catch "", panel_small, 1e5, false);
+    const lx = right - ll.w;
+    paintLine(ctx, ll.line, dim, 1, lx, y + panel_small_base);
+    const badge: []const u8 = switch (s.kind) {
+        .function => "fn",
+        .type => "T",
+        .section => "#",
+        .key => "k",
+    };
+    const kind: syntax.Kind = switch (s.kind) {
+        .function => .function,
+        .type => .type,
+        .section => .keyword,
+        .key => .string,
+    };
+    const x0 = left + f(@min(s.depth, 4)) * 14;
+    const bl = rowLine(badge, panel_small, 1e5, false);
+    paintLine(ctx, bl.line, mixRgb(th.panel, mixRgb(th.muted, th.kinds[@intFromEnum(kind)], 0.6), a), 1, x0 + (badge_w - bl.w) / 2, y + panel_small_base);
+    const x = x0 + badge_w + 6;
+    if (lx - 12 - x < 8) return;
+    const nl = rowLine(s.name, panel_font, lx - 12 - x, false);
+    paintLine(ctx, nl.line, mixRgb(th.panel, th.fg, a), 1, x, y + panel_base);
+    const bits = matchBits(s.name, d.prompt.items);
+    markMatches(ctx, nl, s.name, &bits, 0, mixRgb(th.panel, th.caret, a), x, y + panel_base);
+}
+
+// ---- find's matches ----
+
+/// A regular expression runs over this many bytes at a time, and sees as
+/// many of the text's real bytes on each side, so each search hands
+/// Foundation a short string while `^`, `\b` and look-arounds read what's
+/// really around a match, and a match can run on past the stretch.
+const regex_chunk = 4096;
+/// Matches marked among the rows on show stop at this many.
+const max_vis = 2000;
+
+/// Find's rules, for the keys of what was found with them.
+fn optsKey() [3]u8 {
+    return .{ @as(u8, @intFromEnum(find_opts.case_mode)), @intFromBool(find_opts.whole_word), @intFromBool(find_opts.regex) };
+}
+
+/// Hands `sink.add` each match of `q` in `t[lo..hi]` by find's rules, in
+/// order, until it returns false. Empty matches of a regular expression
+/// are skipped. Fails for a pattern that doesn't compile.
+fn eachMatch(t: []const u8, q: []const u8, lo: usize, hi: usize, sink: anytype) !void {
+    if (q.len == 0 or lo >= hi) return;
+    if (!find_opts.regex) {
+        var i = lo;
+        while (try editor.nextMatchWith(gpa, t, q, i, hi, find_opts)) |m| {
+            if (m.end > hi or !sink.add(.{ m.start, m.end })) return;
+            i = m.end;
+        }
+        return;
+    }
+    var i = lo;
+    while (i < hi) {
+        // Matches that start in `i..edge`, searched in `t[ws..we]`.
+        const edge = @min(i + regex_chunk, hi);
+        const ws = i -| regex_chunk;
+        const we = @min(edge + regex_chunk, t.len);
+        const part = t[ws..we];
+        const stop = @min(hi, we) - ws;
+        while (i < edge) {
+            const m = try editor.nextMatchWith(gpa, part, q, i - ws, stop, find_opts) orelse break;
+            if (ws + m.start >= edge) break;
+            if (m.end == m.start) {
+                i = editor.nextChar(t, ws + m.end);
+                continue;
+            }
+            if (!sink.add(.{ ws + m.start, ws + m.end })) return;
+            i = ws + m.end;
+        }
+        i = @max(i, edge);
+    }
+}
+
+const SpanSink = struct {
+    list: *std.ArrayList([2]usize),
+
+    fn add(s: *SpanSink, m: [2]usize) bool {
+        s.list.append(gpa, m) catch return false;
+        return s.list.items.len < max_vis;
+    }
+};
+
+const TickSink = struct {
+    d: *Doc,
+    /// Matches seen, which stop at `count_cap` as find's count does.
+    n: usize = 0,
+
+    fn add(s: *TickSink, m: [2]usize) bool {
+        const ticks = &s.d.ticks;
+        const r: u32 = @intCast(rowOf(s.d, m[0]));
+        const n = ticks.items.len;
+        if (n == 0 or ticks.items[n - 1] != r) ticks.append(gpa, r) catch return false;
+        s.n += 1;
+        return ticks.items.len < max_ticks and s.n < editor.count_cap;
+    }
+};
+
+/// Find's matches of `q` among the rows on show, bytes `lo..hi`, inside its
+/// range when it keeps to the selection. Found again only when the query,
+/// its rules, the range, the text or the rows change.
+fn visMatches(d: *Doc, q: []const u8, lo: usize, hi: usize) []const [2]usize {
+    const range = findRange(d);
+    var h = std.hash.Fnv1a_64.init();
+    h.update(q);
+    h.update(&optsKey());
+    if (range) |r| h.update(std.mem.asBytes(&r));
+    h.update(std.mem.asBytes(&[4]u64{ lo, hi, d.file.ed.buf.changes, d.file.id }));
+    const key = h.final();
+    if (key == d.vis_key) return d.vis_m.items;
+    d.vis_key = key;
+    d.vis_m.clearRetainingCapacity();
+    const t = d.file.ed.text();
+    const r = range orelse [2]usize{ 0, t.len };
+    var sink: SpanSink = .{ .list = &d.vis_m };
+    eachMatch(t, q, @max(lo, r[0]), @min(hi, r[1]), &sink) catch {};
+    return d.vis_m.items;
+}
+
+/// Whether selection `s` is a match of find's `q`, inside its range when
+/// it keeps to the selection. A regular expression runs over just the
+/// lines `s` spans, and only again when something changed.
+fn isMatch(d: *Doc, q: []const u8, s: [2]usize) bool {
+    if (s[0] == s[1]) return false;
+    const range = findRange(d);
+    if (range) |r| if (s[0] < r[0] or s[1] > r[1]) return false;
+    const t = d.file.ed.text();
+    if (!find_opts.regex) return s[1] - s[0] == q.len and editor.matches(t, s[0], q, find_opts.sensitive(q), find_opts.whole_word);
+    const stop = if (range) |r| r[1] else t.len;
+    var h = std.hash.Fnv1a_64.init();
+    h.update(q);
+    h.update(&optsKey());
+    h.update(std.mem.asBytes(&[5]u64{ s[0], s[1], stop, d.file.ed.buf.changes, d.file.id }));
+    const key = h.final();
+    if (key != d.curm_key) {
+        d.curm_key = key;
+        // The search sees `regex_chunk` bytes of the text on each side of
+        // `s`, as `eachMatch` does.
+        const ws = s[0] -| regex_chunk;
+        const we = @min(s[1] + regex_chunk, t.len);
+        const m = editor.nextMatchWith(gpa, t[ws..we], q, s[0] - ws, @min(stop, we) - ws, find_opts) catch null;
+        d.curm_hit = if (m) |x| ws + x.start == s[0] and ws + x.end == s[1] else false;
+    }
+    return d.curm_hit;
+}
+
 // ---- soft wrap ----
 
 /// One screen row of a line: bytes `start..end`, with display columns
@@ -5584,53 +7162,199 @@ fn wrapCols(d: *const Doc) usize {
     return if (conf.zen) @min(cols, conf.zen_columns) else cols;
 }
 
-/// Brings the row counts up to date after edits, a resize or a font change.
-/// False leaves invalidation intact; callers must not consume row geometry.
+/// Brings page `p`'s folds up to date with its buffer's edits since they
+/// last looked: folds above the edits stay, folds below move with their
+/// lines, and a fold an edit reached into opens, unless the edit only
+/// touched its first line and left the same block there. True when a fold
+/// opened or closed.
+fn syncFolds(p: *Page) bool {
+    const b = p.ed.buf;
+    if (p.fold_changes == b.changes) return false;
+    const since = p.fold_changes;
+    const old_lines = p.fold_lines;
+    p.fold_changes = b.changes;
+    p.fold_lines = b.lines();
+    const fo = &p.folds;
+    if (fo.folded.items.len == 0) return false;
+    if (b.changes < since or b.changes - since > buffer.journal_len) {
+        fo.clear();
+        return true;
+    }
+    // The edits left the text before the first line they touched alone, and
+    // `keep` bytes at its end: each kept what followed it, so walking back
+    // through them with the length each one left gives the shortest tail.
+    var first: usize = std.math.maxInt(usize);
+    var keep: usize = std.math.maxInt(usize);
+    var len = b.len();
+    var k = b.changes;
+    while (k > since) {
+        k -= 1;
+        const c = b.changeAt(k).?;
+        first = @min(first, c.line);
+        keep = @min(keep, len - (c.pos + c.new_len));
+        len = len - c.new_len + c.old_len;
+    }
+    const delta = @as(isize, @intCast(b.lines())) - @as(isize, @intCast(old_lines));
+    // The last line touched, counted in the text before the edits.
+    const new_last: isize = @intCast(b.lineOf(b.len() - keep));
+    const last: usize = @intCast(@max(new_last - delta, @as(isize, @intCast(first))));
+    const n = fo.folded.items.len;
+    var head: ?fold.Range = null;
+    if (delta == 0 and first == last) for (fo.folded.items) |r| if (r.start == first) {
+        head = r;
+        break;
+    };
+    fo.applyEdit(first, last, delta);
+    if (head) |h| if (fold.rangeAt(b, h.start, p.lang.markdown, p.ed.tabWidth())) |r| if (r.end == h.end) {
+        _ = fo.toggle(gpa, r) catch {};
+    };
+    return fo.folded.items.len != n;
+}
+
+/// Rows laid out with the shown page's folds go stale: they lay out again.
+fn foldsMoved(d: *Doc) void {
+    d.vfirst.clearRetainingCapacity();
+    d.row_key = null;
+}
+
+/// Brings the shown page's folds up to date, and opens the folds that hide
+/// the caret, unless a selection runs into them from above, as one taking
+/// a whole folded line does.
+fn foldsNow(d: *Doc) void {
+    const p = &d.file;
+    var moved = syncFolds(p);
+    const fo = &p.folds;
+    if (fo.folded.items.len > 0) {
+        const b = p.ed.buf;
+        const at = b.lineOf(p.ed.cur);
+        if (fo.isHidden(at)) {
+            const s = p.ed.sel();
+            if (s[0] == s[1] or b.lineOf(s[0]) > fo.visibleLineFor(at)) moved = fo.unfoldContaining(at) or moved;
+        }
+    }
+    if (moved) foldsMoved(d);
+}
+
+/// Brings the card's row counts up to date with its buffer's edits since
+/// it counted them, by any view: the lines the edits touched count again
+/// and the lines past them move with them. False when the buffer no longer
+/// remembers that far back, so every line counts again.
+fn syncWraps(d: *Doc) bool {
+    const b = d.file.ed.buf;
+    const since = d.wraps_seen;
+    const n = b.lines();
+    if (since == b.changes) return d.wraps.items.len == n;
+    if (b.changes < since or b.changes - since > buffer.journal_len or d.wraps.items.len == 0) return false;
+    // As in `syncFolds`: the edits left the lines before `first` alone, and
+    // `keep` bytes at the text's end.
+    var first: usize = std.math.maxInt(usize);
+    var keep: usize = std.math.maxInt(usize);
+    var len = b.len();
+    var k = b.changes;
+    while (k > since) {
+        k -= 1;
+        const c = b.changeAt(k).?;
+        first = @min(first, c.line);
+        keep = @min(keep, len - (c.pos + c.new_len));
+        len = len - c.new_len + c.old_len;
+    }
+    const old_n = d.wraps.items.len;
+    const new_last = b.lineOf(b.len() - keep);
+    // The lines past `new_last` came through whole, the last ones before too.
+    const tail = n - 1 - new_last;
+    if (first > new_last or tail >= old_n or old_n - 1 - tail < first) return false;
+    const was = old_n - tail - first;
+    const now = new_last + 1 - first;
+    if (now > was) {
+        _ = d.wraps.addManyAtAssumeCapacity(first + 1, now - was);
+    } else if (was > now) {
+        d.wraps.replaceRangeAssumeCapacity(first + 1, was - now, &.{});
+    }
+    @memset(d.wraps.items[first..][0..now], 0);
+    d.wraps_from = @min(d.wraps_from, first);
+    return true;
+}
+
+/// Brings the row counts up to date after edits, a resize, a font change or
+/// a fold. False leaves invalidation intact; callers must not consume row geometry.
 fn layout(d: *Doc) bool {
-    const b = &d.file.ed.buf;
+    foldsNow(d);
+    const b = d.file.ed.buf;
     if (!wrapping()) {
-        if (b.wraps.items.len > 0) b.wraps.clearAndFree(gpa);
+        if (d.wraps.items.len > 0) d.wraps.clearAndFree(gpa);
+        d.wraps_cols = 0;
         d.vfirst.clearAndFree(gpa);
         return true;
     }
-    const cols = if (d.closing and b.wraps_cols >= 8) b.wraps_cols else wrapCols(d);
-    const stale = d.vfirst.items.len != b.lines() + 1;
-    b.wraps.ensureTotalCapacity(gpa, b.lines()) catch return false;
-    d.vfirst.ensureTotalCapacity(gpa, b.lines() + 1) catch return false;
-    if (cols != b.wraps_cols or b.wraps.items.len != b.lines()) {
-        b.wraps.items.len = b.lines();
-        b.wraps_cols = cols;
-        @memset(b.wraps.items, 0);
-        b.wraps_from = 0;
+    const cols = if (d.closing and d.wraps_cols >= 8) d.wraps_cols else wrapCols(d);
+    const tw = d.file.ed.tabWidth();
+    const n = b.lines();
+    d.wraps.ensureTotalCapacity(gpa, n) catch return false;
+    d.vfirst.ensureTotalCapacity(gpa, n + 1) catch return false;
+    const kept = cols == d.wraps_cols and tw == d.wraps_tw and conf.hanging_indent == d.wraps_hang and
+        d.wraps_page == d.file.id and d.wraps_buf == @intFromPtr(b) and syncWraps(d);
+    if (!kept) {
+        d.wraps.items.len = n;
+        @memset(d.wraps.items, 0);
+        d.wraps_cols = cols;
+        d.wraps_tw = tw;
+        d.wraps_hang = conf.hanging_indent;
+        d.wraps_page = d.file.id;
+        d.wraps_buf = @intFromPtr(b);
+        d.wraps_from = 0;
     }
-    if (b.wraps_from == std.math.maxInt(usize) and !stale) return true;
-    var from = @min(b.wraps_from, b.lines());
-    for (b.wraps.items[from..], from..) |*w, i| {
+    d.wraps_seen = b.changes;
+    const stale = d.vfirst.items.len != n + 1;
+    if (d.wraps_from == std.math.maxInt(usize) and !stale) return true;
+    var from = @min(d.wraps_from, n);
+    for (d.wraps.items[from..], from..) |*w, i| {
         if (w.* == 0) w.* = @intCast(rowsOf(d, b.line(i), cols));
     }
     const old = d.vfirst.items.len;
-    d.vfirst.items.len = b.lines() + 1;
+    d.vfirst.items.len = n + 1;
     if (from >= old) from = 0;
     var acc: u32 = if (from == 0) 0 else d.vfirst.items[from];
-    for (from..b.lines()) |i| {
-        d.vfirst.items[i] = acc;
-        acc += b.wraps.items[i];
+    const shut_folds = d.file.folds.folded.items;
+    if (shut_folds.len == 0) {
+        for (from..n) |i| {
+            d.vfirst.items[i] = acc;
+            acc += d.wraps.items[i];
+        }
+    } else {
+        // A line inside a fold takes no rows: it's before `shut`, the
+        // furthest past its end that a fold starting above it reaches.
+        var k: usize = 0;
+        var shut: usize = 0;
+        for (from..n) |i| {
+            while (k < shut_folds.len and shut_folds[k].start < i) : (k += 1) shut = @max(shut, @as(usize, shut_folds[k].end) + 1);
+            d.vfirst.items[i] = acc;
+            if (i >= shut) acc += d.wraps.items[i];
+        }
     }
-    d.vfirst.items[b.lines()] = acc;
-    b.wraps_from = std.math.maxInt(usize);
+    d.vfirst.items[n] = acc;
+    d.wraps_from = std.math.maxInt(usize);
     return true;
 }
 
 fn totalRows(d: *const Doc) usize {
-    return if (wrapping()) d.vfirst.items[d.vfirst.items.len - 1] else d.file.ed.buf.lines();
+    if (wrapping()) return d.vfirst.items[d.vfirst.items.len - 1];
+    const n = d.file.ed.buf.lines();
+    const fo = &d.file.folds;
+    return if (fo.folded.items.len == 0) n else @max(n -| fo.totalHidden(), 1);
 }
 
 fn rowOfLine(d: *const Doc, i: usize) usize {
-    return if (wrapping()) d.vfirst.items[i] else i;
+    if (wrapping()) return d.vfirst.items[i];
+    const fo = &d.file.folds;
+    return if (fo.folded.items.len == 0) i else fo.logicalToVisible(i);
 }
 
 fn lineOfRow(d: *const Doc, r: usize) usize {
-    if (!wrapping()) return @min(r, d.file.ed.buf.lines() - 1);
+    if (!wrapping()) {
+        const n = d.file.ed.buf.lines();
+        const fo = &d.file.folds;
+        return if (fo.folded.items.len == 0) @min(r, n - 1) else fo.visibleToLogical(r, n);
+    }
     return buffer.lastAtMost(d.vfirst.items[0 .. d.vfirst.items.len - 1], r);
 }
 
@@ -5666,7 +7390,7 @@ fn hangOf(l: []const u8, cols: usize, tw: usize) usize {
 /// a blank line the smaller indent of the nearest lines with text around
 /// it (looking 64 lines each way), so guides run through blank lines.
 fn guideCols(d: *const Doc, i: usize, tw: usize) usize {
-    const b = &d.file.ed.buf;
+    const b = d.file.ed.buf;
     if (indentCols(b.line(i), tw)) |c| return c;
     var up: usize = 0;
     var j = i;
@@ -5690,7 +7414,7 @@ fn guideCols(d: *const Doc, i: usize, tw: usize) usize {
 fn segFrom(d: *const Doc, l: []const u8, s: Seg) Seg {
     const tw = d.file.ed.tabWidth();
     if (!wrapping()) return .{ .end = l.len, .tw = tw };
-    const cols = d.file.ed.buf.wraps_cols;
+    const cols = d.wraps_cols;
     const ind = if (s.k == 0) 0 else if (s.k == 1) hangOf(l, cols, tw) else s.ind;
     const r = editor.rowEnd(l, s.start, s.col, cols - ind, tw);
     return .{ .k = s.k, .start = s.start, .col = s.col, .end = r.end, .ecol = r.col, .tw = tw, .ind = ind };
@@ -5707,11 +7431,12 @@ fn wrapCache(dc: *const Doc, l: []const u8, first: *Seg) ?[]const Seg {
     }
     const d: *Doc = @constCast(dc);
     const ptr = @intFromPtr(l.ptr);
+    const gap_at = d.file.ed.buf.gap_start;
     const chg = d.file.ed.buf.changes;
-    const cols = d.file.ed.buf.wraps_cols;
+    const cols = d.wraps_cols;
     const tw = d.file.ed.tabWidth();
     const hang = conf.hanging_indent;
-    if (d.wrap_ptr == ptr and d.wrap_len == l.len and d.wrap_chg == chg and d.wrap_cols == cols and d.wrap_tw == tw and d.wrap_hang == hang and d.wrap_segs.items.len > 0) {
+    if (d.wrap_ptr == ptr and d.wrap_len == l.len and d.wrap_gap == gap_at and d.wrap_chg == chg and d.wrap_cols == cols and d.wrap_tw == tw and d.wrap_hang == hang and d.wrap_segs.items.len > 0) {
         return d.wrap_segs.items;
     }
     var s = segFrom(dc, l, .{});
@@ -5735,6 +7460,7 @@ fn wrapCache(dc: *const Doc, l: []const u8, first: *Seg) ?[]const Seg {
     }
     d.wrap_ptr = ptr;
     d.wrap_len = l.len;
+    d.wrap_gap = gap_at;
     d.wrap_chg = chg;
     d.wrap_cols = cols;
     d.wrap_tw = tw;
@@ -5784,7 +7510,7 @@ fn caretRow(d: *Doc) ?RowCol {
         .page = d.file.id,
         .changes = d.file.ed.buf.changes,
         .cursor = d.file.ed.cur,
-        .cols = d.file.ed.buf.wraps_cols,
+        .cols = d.wraps_cols,
         .tw = d.file.ed.tabWidth(),
         .wrap = wrapping(),
         .hang = conf.hanging_indent,
@@ -5796,8 +7522,11 @@ fn caretRow(d: *Doc) ?RowCol {
 }
 
 fn rowColOf(d: *const Doc, pos: usize) RowCol {
-    const b = &d.file.ed.buf;
+    const b = d.file.ed.buf;
     const i = b.lineOf(pos);
+    // A spot inside a fold shows at the end of the line the fold hangs from.
+    const fo = &d.file.folds;
+    if (fo.folded.items.len > 0 and fo.isHidden(i)) return rowColOf(d, b.lineEnd(fo.visibleLineFor(i)));
     const l = b.line(i);
     const p = @min(pos - b.lineStart(i), l.len);
     const s = segOf(d, l, p);
@@ -5805,9 +7534,11 @@ fn rowColOf(d: *const Doc, pos: usize) RowCol {
 }
 
 fn rowOf(d: *const Doc, pos: usize) usize {
-    const b = &d.file.ed.buf;
+    const b = d.file.ed.buf;
     const i = b.lineOf(pos);
-    if (!wrapping()) return i;
+    if (!wrapping()) return rowOfLine(d, i);
+    const fo = &d.file.folds;
+    if (fo.folded.items.len > 0 and fo.isHidden(i)) return rowOf(d, b.lineEnd(fo.visibleLineFor(i)));
     const l = b.line(i);
     const p = @min(pos - b.lineStart(i), l.len);
     return rowOfLine(d, i) + segOf(d, l, p).k;
@@ -5820,14 +7551,14 @@ fn vmove(d: *Doc, delta: isize, extend: bool) bool {
     const want = e.want orelse here.col;
     const to = @as(isize, @intCast(here.row)) + delta;
     const r: usize = @intCast(std.math.clamp(to, 0, @as(isize, @intCast(totalRows(d) - 1))));
-    const pos = if (r == here.row) (if (delta < 0) @as(usize, 0) else e.text().len) else byteAtRow(d, r, f(want));
+    const pos = if (r == here.row) (if (delta < 0) @as(usize, 0) else e.len()) else byteAtRow(d, r, f(want));
     e.moveTo(pos, extend);
     e.want = want;
     return true;
 }
 
 fn byteAtRow(d: *const Doc, row: usize, x: f64) usize {
-    const b = &d.file.ed.buf;
+    const b = d.file.ed.buf;
     const i = lineOfRow(d, row);
     const l = b.line(i);
     const s = segN(d, l, row - rowOfLine(d, i));
@@ -5838,7 +7569,7 @@ fn byteAtRow(d: *const Doc, row: usize, x: f64) usize {
 /// first row going left, where the editor's smart home takes over.
 fn rowEdge(d: *Doc, right: bool, extend: bool) ?bool {
     if (!layout(d)) return null;
-    const b = &d.file.ed.buf;
+    const b = d.file.ed.buf;
     const i = b.lineOf(d.file.ed.cur);
     const l = b.line(i);
     const s = segOf(d, l, d.file.ed.cur - b.lineStart(i));
@@ -5874,7 +7605,11 @@ fn clampScroll(d: *Doc) bool {
 /// fewer when the card is too short for them.
 const scroll_off = 2;
 fn reveal(d: *Doc) void {
-    const c = caretRow(d) orelse return;
+    revealRow(d, caretRow(d) orelse return);
+}
+
+/// Scrolls to show screen row and column `c` as `reveal` does the caret's.
+fn revealRow(d: *Doc, c: RowCol) void {
     const y = f(c.row) * lh;
     const th = textH(d);
     if (conf.typewriter) {
@@ -5912,7 +7647,7 @@ fn markLen(s: []const u8, marks: []const []const u8) usize {
 
 fn trackFocus(d: *Doc) void {
     if (conf.focus != .off) {
-        const b = &d.file.ed.buf;
+        const b = d.file.ed.buf;
         const text = d.file.ed.text();
         var lo = b.lineOf(d.file.ed.cur);
         var hi = lo;
@@ -5966,7 +7701,7 @@ fn trackFocus(d: *Doc) void {
 }
 
 fn untitledChanged(d: *Doc) void {
-    if ((d.file.ed.text().len > 0 or d.file.draft != null) and d.file.ed.buf.changes != d.file.draft_armed) {
+    if ((d.file.ed.len() > 0 or d.file.draft != null) and d.file.ed.buf.changes != d.file.draft_armed) {
         d.file.draft_armed = d.file.ed.buf.changes;
         objc.later(d.win.view, "saveDrafts:", null, 1);
     }
@@ -5982,6 +7717,8 @@ fn untitledChanged(d: *Doc) void {
 /// Redraws `d`'s window, which shows the dot of unsaved changes in its
 /// close button when any of its cards has some.
 fn refresh(d: *Doc) void {
+    // Another view of the text follows the edit on this same frame.
+    if (d.file.ed.seen != d.file.ed.buf.changes) syncSharedPeers(&d.file);
     // Typewriter mode recenters when the caret moves or the text changes,
     // but not after a wheel scroll alone.
     if (conf.typewriter and (d.center_at != d.file.ed.cur or d.center_changes != d.file.ed.buf.changes)) reveal(d);
@@ -5994,6 +7731,10 @@ fn refresh(d: *Doc) void {
             msg(void, d.win.view, "setNeedsDisplayInRect:", .{cardDirtyRect(o)});
         };
     } else msg(void, d.win.view, "setNeedsDisplay:", .{true});
+    // The card showing the other side of a comparison marks the lines afresh.
+    if (d.file.diff_peer != 0) if (pageRef(d.file.diff_peer)) |r| if (r.j == r.d.at and r.d != d) {
+        msg(void, r.d.win.view, "setNeedsDisplayInRect:", .{cardDirtyRect(r.d)});
+    };
     const now_dirty = d.dirty();
     if (now_dirty != d.was_dirty) {
         d.was_dirty = now_dirty;
@@ -6114,18 +7855,23 @@ pub const ax = struct {
         return .{ .y = top_h, .w = side_w, .h = @max(msg(Rect, w.view, "bounds", .{}).h - top_h, 0) };
     }
 
-    pub fn rows() []const tree_mod.Row {
-        return tree.rows.items;
+    pub fn rows(w: *const Win) []const tree_mod.Row {
+        return w.tree.rows.items;
     }
 
-    /// Counts tree rebuilds, so a row knows when to look itself up again.
-    pub fn treeGen() u32 {
-        return tree_gen;
+    /// Counts `w`'s tree rebuilds, so a row knows when to look itself up again.
+    pub fn treeGen(w: *const Win) u32 {
+        return w.tree_gen;
     }
 
-    pub fn rowOpen(i: usize) bool {
-        const row = tree.rows.items[i];
-        return row.dir and tree.isOpen(row.rel);
+    pub fn rowOpen(w: *const Win, i: usize) bool {
+        const row = w.tree.rows.items[i];
+        return row.dir and w.tree.isOpen(row.rel);
+    }
+
+    /// The folder `w`'s sidebar shows.
+    pub fn root(w: *const Win) ?[]const u8 {
+        return w.root;
     }
 
     /// Where row `i` draws now: pinned under the folder's name, or in the list.
@@ -6133,10 +7879,10 @@ pub const ax = struct {
         const now = CACurrentMediaTime();
         const sy = sideOffset(w, now);
         var vs: [2]FoldView = undefined;
-        const vn = foldViews(tree.rows.items, now, &vs);
+        const vn = foldViews(w, now, &vs);
         var stuck: [max_stuck]usize = undefined;
-        const n = stuckRows(sy, vs[0..vn], &stuck);
-        for (stuck[0..n], 0..) |k, slot| if (k == i) return .{ .y = pinnedY(k, slot, sy, vs[0..vn]), .w = side_w, .h = side_h };
+        const n = stuckRows(w, sy, vs[0..vn], &stuck);
+        for (stuck[0..n], 0..) |k, slot| if (k == i) return .{ .y = pinnedY(w, k, slot, sy, vs[0..vn]), .w = side_w, .h = side_h };
         return .{ .y = listTop() + f(i) * side_h - shiftOf(vs[0..vn], i) - sy, .w = side_w, .h = side_h };
     }
 
@@ -6152,13 +7898,13 @@ pub const ax = struct {
         @memcpy(buf[0..rel.len], rel);
         const want = buf[0..rel.len];
         // Shutting a folder rebuilds the rows, so look the row up after.
-        for (&folds) |*o| if (o.closing) finishFold(o);
-        const i = tree.rowOf(want) orelse return false;
-        if (tree.rows.items[i].dir) {
-            startFold(i);
+        for (&w.folds) |*o| if (o.closing) finishFold(w, o);
+        const i = w.tree.rowOf(want) orelse return false;
+        if (w.tree.rows.items[i].dir) {
+            startFold(w, i);
             return true;
         }
-        const path = std.fmt.allocPrint(gpa, "{s}/{s}", .{ root orelse return false, want }) catch return false;
+        const path = std.fmt.allocPrint(gpa, "{s}/{s}", .{ w.root orelse return false, want }) catch return false;
         defer gpa.free(path);
         return open(path, w.focus);
     }
@@ -6167,7 +7913,7 @@ pub const ax = struct {
 // ---- syntax colors ----
 
 fn syncStates(d: *Doc, upto: usize) void {
-    const s = syntax.syncStatesShift(gpa, d.file.lang, &d.file.ed.buf, &d.file.states, upto) catch {
+    const s = syntax.syncStatesShift(gpa, d.file.lang, d.file.ed.buf, &d.file.states, upto) catch {
         d.file.states.clearRetainingCapacity();
         d.lex[0].clear();
         return;
@@ -6262,7 +8008,7 @@ fn lineKinds(d: *Doc, i: usize, l: []const u8, walk: *usize, reuse: bool) ?usize
 
 /// The first line with words on it, which names an untitled file.
 fn nameRow(ed: *const Editor) ?usize {
-    const b = &ed.buf;
+    const b = ed.buf;
     for (0..b.lines()) |i| if (std.mem.trim(u8, b.line(i), " \t\r#>*-").len > 0) return i;
     return null;
 }
@@ -6359,7 +8105,7 @@ fn headLine(d: *const Doc, room: f64) Head {
     const dir = std.fs.path.dirname(p) orelse "/";
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     var rel = tilde(&pbuf, dir);
-    if (root) |r| {
+    if (d.win.root) |r| {
         if (std.mem.eql(u8, dir, r)) return head;
         if (dir.len > r.len and std.mem.startsWith(u8, dir, r) and dir[r.len] == '/') rel = dir[r.len + 1 ..];
     }
@@ -6448,10 +8194,10 @@ var panel_font: Id = null;
 var panel_small: Id = null;
 var panel_base: f64 = 0;
 var panel_small_base: f64 = 0;
-/// How many rows the panel's height holds: the picks up to `list_rows`, or
-/// the one "No matches".
+/// How many rows the panel's height holds: the list's up to `list_rows`,
+/// or the one that says why it's empty.
 fn panelRows(d: *const Doc) usize {
-    return std.math.clamp(d.npicks, 1, list_rows);
+    return std.math.clamp(listN(d), 1, list_rows);
 }
 
 /// The fixed-size row fonts, made once at launch.
@@ -6472,19 +8218,23 @@ fn rowText(ctx: Id, s: []const u8, fnt: Id, c: Rgb, x: f64, y: f64, room: f64) f
     return line.w;
 }
 
-/// The row shown when nothing matches: one dim "No matches" in the row font,
-/// with its top at `top` (pushed down by `rise`), drawn at opacity `a`.
-fn panelNone(ctx: Id, th: *const Theme, left: f64, top: f64, a: f64, rise: f64) void {
+/// The row shown when the list is empty, saying why, in the row font with
+/// its top at `top` (pushed down by `rise`), drawn at opacity `a`.
+fn panelNone(ctx: Id, d: *const Doc, th: *const Theme, left: f64, top: f64, a: f64, rise: f64) void {
     if (a < 0.01) return;
-    _ = rowText(ctx, "No matches", panel_font, mixRgb(th.panel, th.muted, a), left, top + rise, 1e5);
+    _ = rowText(ctx, emptyRow(d), panel_font, mixRgb(th.panel, th.muted, a), left, top + rise, 1e5);
 }
 
-/// One row of the palette or quick open list, picked by `p`, whose content
-/// runs from `left` to `right`, with its top at `y` (pushed down by `rise`),
-/// drawn at opacity `a`.
+/// One row of the list, picked by `p`, whose content runs from `left` to
+/// `right`, with its top at `y` (pushed down by `rise`), drawn at opacity `a`.
 fn panelRow(ctx: Id, d: *const Doc, th: *const Theme, dark: bool, p: usize, left: f64, right: f64, top: f64, a: f64, rise: f64) void {
     if (a < 0.01) return;
     const y = top + rise;
+    switch (d.list_kind) {
+        .folder => return folderRow(ctx, d, th, p, left, right, y, a),
+        .symbols => return symbolRow(ctx, d, th, p, left, right, y, a),
+        .picks => {},
+    }
     const ink = mixRgb(th.panel, th.fg, a);
     const dim = mixRgb(th.panel, th.muted, a);
     if (d.palette) {
@@ -6513,7 +8263,7 @@ fn panelRow(ctx: Id, d: *const Doc, th: *const Theme, dark: bool, p: usize, left
         } else _ = rowText(ctx, name, panel_font, name_ink, x, y, room);
         return;
     }
-    const paths = (quick orelse return).paths.items;
+    const paths = (d.win.quick orelse return).paths.items;
     if (p >= paths.len) return;
     const path = paths[p];
     const slash = if (std.mem.lastIndexOfScalar(u8, path, '/')) |j| j + 1 else 0;
@@ -6593,7 +8343,7 @@ fn rowStatus(w: *const Win, rel: []const u8, now: f64) struct { dot: f64 = 0, lo
     for (docs.items) |d| if (d.win == w) {
         for (0..tabCount(d)) |j| {
             const pg = tabPage(d, j);
-            if (pg.path) |p| if (relOf(p)) |r| if (std.mem.eql(u8, r, rel)) {
+            if (pg.path) |p| if (relOf(w, p)) |r| if (std.mem.eql(u8, r, rel)) {
                 if (dot == null) dot = std.math.clamp(pg.dot.at(now), 0, 1);
                 if (pg.locked) locked = true;
                 if (locked) return .{ .dot = dot.?, .locked = true };
@@ -6637,8 +8387,8 @@ const max_stuck = 3;
 /// `out`. An open folder pins the moment its row reaches its slot, so it never
 /// slides under the ones above. They pin over the rows they cover, so the row
 /// they hold is the one under them: a few passes settle it.
-fn stuckRows(sy: f64, vs: []const FoldView, out: *[max_stuck]usize) usize {
-    const rows = tree.rows.items;
+fn stuckRows(w: *const Win, sy: f64, vs: []const FoldView, out: *[max_stuck]usize) usize {
+    const rows = w.tree.rows.items;
     var n: usize = 0;
     for (0..max_stuck + 1) |_| {
         const t = foldedRow(@max(sy, 0) + f(n) * side_h, vs, rows.len) orelse break;
@@ -6667,8 +8417,8 @@ fn stuckRows(sy: f64, vs: []const FoldView, out: *[max_stuck]usize) usize {
     return n;
 }
 
-fn pinnedY(i: usize, slot: usize, sy: f64, vs: []const FoldView) f64 {
-    const end = tree.end(i);
+fn pinnedY(w: *const Win, i: usize, slot: usize, sy: f64, vs: []const FoldView) f64 {
+    const end = w.tree.end(i);
     return @min(listTop() + f(slot) * side_h, listTop() + f(end) * side_h - shiftOf(vs, end) - sy - side_h);
 }
 
@@ -6677,9 +8427,9 @@ fn pinnedAt(w: *const Win, y: f64, now: f64, vs: []const FoldView) ?usize {
     if (y < listTop() or y >= msg(Rect, w.view, "bounds", .{}).h - gap) return null;
     const sy = sideOffset(w, now);
     var stuck: [max_stuck]usize = undefined;
-    const n = stuckRows(sy, vs, &stuck);
+    const n = stuckRows(w, sy, vs, &stuck);
     for (stuck[0..n], 0..) |i, slot| {
-        const top = pinnedY(i, slot, sy, vs);
+        const top = pinnedY(w, i, slot, sy, vs);
         if (y >= top and y < top + side_h) return i;
     }
     return null;
@@ -6689,7 +8439,7 @@ fn pinnedAt(w: *const Win, y: f64, now: f64, vs: []const FoldView) ?usize {
 fn sideRow(w: *const Win, y: f64) ?usize {
     const now = CACurrentMediaTime();
     var vs: [2]FoldView = undefined;
-    const vn = foldViews(tree.rows.items, now, &vs);
+    const vn = foldViews(w, now, &vs);
     return pinnedAt(w, y, now, vs[0..vn]) orelse listRow(w, y, now, vs[0..vn]);
 }
 
@@ -6699,7 +8449,7 @@ fn sideOffset(w: *const Win, now: f64) f64 {
 
 fn listRow(w: *const Win, y: f64, now: f64, vs: []const FoldView) ?usize {
     if (y < listTop() or y >= msg(Rect, w.view, "bounds", .{}).h - gap) return null;
-    return foldedRow(y - listTop() + sideOffset(w, now), vs, tree.rows.items.len);
+    return foldedRow(y - listTop() + sideOffset(w, now), vs, w.tree.rows.items.len);
 }
 
 /// Inverts the same fold offsets used by drawing and pinned ancestors.
@@ -6740,9 +8490,9 @@ test "folded row geometry maps compressed neighbors and endpoints" {
 /// folder's own rows fade in or out under it, and its chevron turns.
 const fold_time = 0.2;
 
-/// The folder opening or closing in every window's sidebar. An opening
-/// folder's rows are in the tree from the start; a closing one keeps its
-/// rows on show until it's shut.
+/// A folder opening or closing in a window's sidebar (see `Win.folds`). An
+/// opening folder's rows are in the tree from the start; a closing one
+/// keeps its rows on show until it's shut.
 const Fold = struct {
     at: usize = 0,
     /// The rows it holds.
@@ -6754,19 +8504,15 @@ const Fold = struct {
     len: usize = 0,
 };
 
-/// The folders folding now. Slot 0 is the latest click's; a folder still
-/// opening or closing when another click comes moves to slot 1 and
-/// finishes there, so a click never snaps the folder before it.
-var folds: [2]Fold = .{ .{}, .{} };
-
 /// A folding folder as drawn: its row, where its rows end, how far open it
 /// is and how far the rows after it have slid up.
 const FoldView = struct { at: usize, rest: usize, n: usize, p: f64, off: f64, closing: bool };
 
-/// The folders that are folding on screen, by `rows`, into `out`.
-fn foldViews(rows: []const tree_mod.Row, now: f64, out: *[2]FoldView) usize {
+/// The folders folding in `w`'s sidebar now, by its rows, into `out`.
+fn foldViews(w: *const Win, now: f64, out: *[2]FoldView) usize {
+    const rows = w.tree.rows.items;
     var nv: usize = 0;
-    for (&folds) |*o| {
+    for (&w.folds) |*o| {
         if ((!o.closing and !o.t.moving(now)) or o.at >= rows.len or !std.mem.eql(u8, rows[o.at].rel, o.rel[0..o.len])) continue;
         const p = std.math.clamp(o.t.at(now), 0, 1);
         out[nv] = .{ .at = o.at, .rest = o.at + o.n + 1, .n = o.n, .p = p, .off = (1 - p) * f(o.n) * side_h, .closing = o.closing };
@@ -6799,35 +8545,35 @@ fn insideOf(vs: []const FoldView, i: usize) ?FoldView {
     return null;
 }
 
-/// True while any folder opens or closes.
-fn foldsBusy(now: f64) bool {
-    for (folds) |o| if (o.t.moving(now) or o.closing) return true;
+/// True while any folder in `w`'s sidebar opens or closes.
+fn foldsBusy(w: *const Win, now: f64) bool {
+    for (w.folds) |o| if (o.t.moving(now) or o.closing) return true;
     return false;
 }
 
-/// Finds folder `o`'s row again after the tree changed. A folder that's
+/// Finds folder `o`'s row again after `w`'s tree changed. A folder that's
 /// gone from the list stops folding.
-fn refindFold(o: *Fold, now: f64) void {
+fn refindFold(w: *const Win, o: *Fold, now: f64) void {
     if (!o.closing and !o.t.moving(now)) return;
-    if (tree.rowOf(o.rel[0..o.len])) |i| {
+    if (w.tree.rowOf(o.rel[0..o.len])) |i| {
         o.at = i;
-        o.n = tree.end(i) - i - 1;
+        o.n = w.tree.end(i) - i - 1;
         return;
     }
     o.closing = false;
     o.t.snap(1);
 }
 
-/// Opens or closes the folder at row `i`. A folder that's still folding
-/// turns around from where it got to; another one still folding keeps
-/// going on its own record.
-fn startFold(i: usize) void {
-    defer for (wins.items) |w| redrawSide(w);
+/// Opens or closes the folder at row `i` of `w`'s sidebar. A folder that's
+/// still folding turns around from where it got to; another one still
+/// folding keeps going on its own record.
+fn startFold(w: *Win, i: usize) void {
+    defer redrawSide(w);
     const now = CACurrentMediaTime();
     var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const rel = rel_buf[0..tree.rows.items[i].rel.len];
-    @memcpy(rel, tree.rows.items[i].rel);
-    for (&folds) |*o| if (o.t.moving(now) and std.mem.eql(u8, rel, o.rel[0..o.len])) {
+    const rel = rel_buf[0..w.tree.rows.items[i].rel.len];
+    @memcpy(rel, w.tree.rows.items[i].rel);
+    for (&w.folds) |*o| if (o.t.moving(now) and std.mem.eql(u8, rel, o.rel[0..o.len])) {
         o.closing = !o.closing;
         return o.t.aim(if (o.closing) 0 else 1, now);
     };
@@ -6836,26 +8582,26 @@ fn startFold(i: usize) void {
     // opening one lands open.
     var at = i;
     while (true) {
-        const e = tree.end(at);
-        const crowded = folds[0].t.moving(now) and folds[1].t.moving(now);
+        const e = w.tree.end(at);
+        const crowded = w.folds[0].t.moving(now) and w.folds[1].t.moving(now);
         var hit: ?*Fold = null;
-        for (&folds, 0..) |*o, s| if (o.t.moving(now) and ((o.at < e and at < o.at + o.n + 1) or (crowded and s == 1))) {
+        for (&w.folds, 0..) |*o, s| if (o.t.moving(now) and ((o.at < e and at < o.at + o.n + 1) or (crowded and s == 1))) {
             hit = o;
         };
         const o = hit orelse break;
-        if (o.closing) finishFold(o) else o.t.snap(1);
-        at = tree.rowOf(rel) orelse return;
+        if (o.closing) finishFold(w, o) else o.t.snap(1);
+        at = w.tree.rowOf(rel) orelse return;
     }
-    const shut = tree.isOpen(rel);
-    if (folds[0].t.moving(now)) folds[1] = folds[0];
-    const fo = &folds[0];
+    const shut = w.tree.isOpen(rel);
+    if (w.folds[0].t.moving(now)) w.folds[1] = w.folds[0];
+    const fo = &w.folds[0];
     @memcpy(fo.rel[0..rel.len], rel);
     fo.len = rel.len;
     fo.closing = shut;
     if (!shut) {
-        tree.toggle(gpa, rel);
-        rebuildTree();
-        at = tree.rowOf(rel) orelse {
+        w.tree.toggle(gpa, rel);
+        rebuildTree(w);
+        at = w.tree.rowOf(rel) orelse {
             fo.closing = false;
             fo.t.snap(1);
             return;
@@ -6864,26 +8610,26 @@ fn startFold(i: usize) void {
     fo.at = at;
     fo.t.snap(if (shut) 1 else 0);
     fo.t.aim(if (shut) 0 else 1, now);
-    fo.n = tree.end(at) - at - 1;
-    for (wins.items) |w| hoverNow(w);
+    fo.n = w.tree.end(at) - at - 1;
+    hoverNow(w);
 }
 
-/// Shuts folder `o` for good: the tree drops its rows, and the other
+/// Shuts folder `o` for good: `w`'s tree drops its rows, and the other
 /// folder still folding finds its row again.
-fn finishFold(o: *Fold) void {
+fn finishFold(w: *Win, o: *Fold) void {
     o.closing = false;
     o.t.snap(0);
-    if (tree.isOpen(o.rel[0..o.len])) {
-        tree.toggle(gpa, o.rel[0..o.len]);
-        rebuildTree();
+    if (w.tree.isOpen(o.rel[0..o.len])) {
+        w.tree.toggle(gpa, o.rel[0..o.len]);
+        rebuildTree(w);
     }
-    for (wins.items) |w| hoverNow(w);
-    for (wins.items) |w| redrawSide(w);
+    hoverNow(w);
+    redrawSide(w);
 }
 
-/// Shuts the closing folders whose rows have folded away.
-fn finishFolds(now: f64) void {
-    for (&folds) |*o| if (o.closing and !o.t.moving(now)) finishFold(o);
+/// Shuts the closing folders in `w`'s sidebar whose rows have folded away.
+fn finishFolds(w: *Win, now: f64) void {
+    for (&w.folds) |*o| if (o.closing and !o.t.moving(now)) finishFold(w, o);
 }
 
 fn sideHoverPill(ctx: Id, th: *const Theme, dark: bool, key: bool, a: f64, y: f64) void {
@@ -6908,10 +8654,10 @@ fn rowIconX(depth: u16) f64 {
 /// on show in the focused card has its name in bold, which fades in as the
 /// selection's highlight arrives and out as it leaves.
 fn drawRow(w: *Win, ctx: Id, th: *const Theme, dark: bool, i: usize, y: f64, turn: ?f64, sh: f64, now: f64) void {
-    const row = tree.rows.items[i];
+    const row = w.tree.rows.items[i];
     const s = side_icon;
     const x = rowIconX(row.depth) - 10;
-    if (w.menu_row == i and w.menu_gen == tree_gen) {
+    if (w.menu_row == i and w.menu_gen == w.tree_gen) {
         const ma = w.menu_a.at(now);
         if (ma > 0.01) menuMark(ctx, th, ma, side_inset, y, side_w - 2 * side_inset - 2, side_h, side_radius);
     }
@@ -6926,7 +8672,7 @@ fn drawRow(w: *Win, ctx: Id, th: *const Theme, dark: bool, i: usize, y: f64, tur
             objc.CGContextTranslateCTM(ctx, -cx - 6, -cy - 6);
             gfx.drawIcon(ctx, icon(.closed, dark, th), cx, cy, 12);
             objc.CGContextRestoreGState(ctx);
-        } else gfx.drawIcon(ctx, icon(if (tree.isOpen(row.rel)) .opened else .closed, dark, th), cx, cy, 12);
+        } else gfx.drawIcon(ctx, icon(if (w.tree.isOpen(row.rel)) .opened else .closed, dark, th), cx, cy, 12);
     }
     // A row whose file is being dragged out dims, and comes back as its copy goes.
     const lift = rowLift(w, i, now);
@@ -6934,7 +8680,7 @@ fn drawRow(w: *Win, ctx: Id, th: *const Theme, dark: bool, i: usize, y: f64, tur
         objc.CGContextSaveGState(ctx);
         objc.CGContextSetAlpha(ctx, 1 - 0.6 * lift);
     }
-    const sl = &side_lines.items[i];
+    const sl = &w.side_lines.items[i];
     if (sl.full == null) sl.full = uiLine(row.rel[row.base..], side_font, 1e9);
     if (!row.dir and sl.icon == null) sl.icon = iconFor(row.rel[row.base..]);
     if (row.dir) gfx.drawIcon(ctx, icon(.folder, dark, th), x + 10, iy, s) else gfx.tile(ctx, sl.icon, x + 10, iy, s);
@@ -6946,14 +8692,14 @@ fn drawRow(w: *Win, ctx: Id, th: *const Theme, dark: bool, i: usize, y: f64, tur
     var nw = if (1 - bp > 0.001) drawLineA(ctx, plain, th.fg, 1 - bp, nx, y + side_base) else if (plain == sl.full) sl.w else lineW(plain);
     if (bp > 0.001) {
         const selected = w.sel.row == i;
-        if (selected and (w.bold[0].line.full == null or w.bold[0].row != i or w.bold[0].gen != tree_gen)) {
+        if (selected and (w.bold[0].line.full == null or w.bold[0].row != i or w.bold[0].gen != w.tree_gen)) {
             // The row it leaves keeps its bold name for the length of the hop.
             w.bold[1].line.clear();
             w.bold[1] = w.bold[0];
-            w.bold[0] = .{ .line = .{ .full = uiLine(row.rel[row.base..], name_font, 1e9) }, .row = i, .gen = tree_gen };
+            w.bold[0] = .{ .line = .{ .full = uiLine(row.rel[row.base..], name_font, 1e9) }, .row = i, .gen = w.tree_gen };
         }
         const kept: ?*SideLine = for (&w.bold) |*b| {
-            if (b.line.full != null and b.row == i and b.gen == tree_gen) break &b.line;
+            if (b.line.full != null and b.row == i and b.gen == w.tree_gen) break &b.line;
         } else null;
         const line = if (kept) |k| sideFit(k, name_font, room) else uiLine(row.rel[row.base..], name_font, room);
         defer if (kept == null) if (line) |l| objc.CFRelease(l);
@@ -6975,14 +8721,14 @@ fn drawRow(w: *Win, ctx: Id, th: *const Theme, dark: bool, i: usize, y: f64, tur
 
 /// Settles the sidebar's scroll position before its rows draw.
 fn sideScroll(w: *Win, cur: ?[]const u8, view_h: f64, shut: f64, now: f64) f64 {
-    const rows = tree.rows.items;
+    const rows = w.tree.rows.items;
     // The list glides to a focused file that's out of view, once it's
     // been drawn; on the first draw it's just there.
     const was = sideOffset(w, now);
     var glide = false;
     if (w.side_find) {
         w.side_find = false;
-        if (cur) |c| if (tree.rowOf(c)) |i| {
+        if (cur) |c| if (w.tree.rowOf(c)) |i| {
             const y = f(i) * side_h;
             if (y < w.side_y or y + side_h > w.side_y + view_h) {
                 w.side_y = y - view_h / 3;
@@ -7006,17 +8752,17 @@ fn sideScroll(w: *Win, cur: ?[]const u8, view_h: f64, shut: f64, now: f64) f64 {
 /// `fade` is the sidebar's alpha while it slides, applied here unless the
 /// caller draws it `layered`, into a transparency layer with that alpha.
 fn drawSide(w: *Win, ctx: Id, th: *const Theme, dark: bool, key: bool, bg: Rgb, fade: f64, layered: bool, now: f64) void {
-    const rows = tree.rows.items;
+    const rows = w.tree.rows.items;
     const lt = listTop();
     const full_h = msg(Rect, w.view, "bounds", .{}).h;
     // The list stops where the cards do, a gap above the window's bottom.
     const view_h = full_h - lt - gap;
-    const cur = if (w.focus.file.path) |p| relOf(p) else null;
+    const cur = if (w.focus.file.path) |p| relOf(w, p) else null;
     // A closing folder's rows are still in the tree while it folds: leave
     // out the part already shut, so the clamp eases down with the fold
     // instead of dropping in one frame when the rows go.
     var vs: [2]FoldView = undefined;
-    const vn = foldViews(rows, now, &vs);
+    const vn = foldViews(w, now, &vs);
     var moved: f64 = 0;
     var shut: f64 = 0;
     for (vs[0..vn]) |v| {
@@ -7024,14 +8770,14 @@ fn drawSide(w: *Win, ctx: Id, th: *const Theme, dark: bool, key: bool, bg: Rgb, 
         if (v.closing) shut += v.off;
     }
     const sy = sideScroll(w, cur, view_h, shut, now);
-    if (side_lines.items.len < rows.len) side_lines.appendNTimes(gpa, .{}, rows.len - side_lines.items.len) catch return;
+    if (w.side_lines.items.len < rows.len) w.side_lines.appendNTimes(gpa, .{}, rows.len - w.side_lines.items.len) catch return;
 
     objc.CGContextSaveGState(ctx);
     objc.CGContextClipToRect(ctx, .{ .y = top_h - 6, .w = side_w - 2, .h = full_h - top_h + 6 });
-    if (side_head.full == null) side_head.full = uiLine(std.fs.path.basename(root.?), name_font, 1e9);
+    if (w.side_head.full == null) w.side_head.full = uiLine(std.fs.path.basename(w.root.?), name_font, 1e9);
     // The folder's name is a button for its menu: a capsule under the mouse,
     // a stronger fill while pressed.
-    const head_line = sideFit(&side_head, name_font, side_w - 46);
+    const head_line = sideFit(&w.side_head, name_font, side_w - 46);
     const hw = lineW(head_line);
     w.head_w = hw + 17;
     const head_a = @max(0.08 * w.hot_t[2].at(now), 0.14 * (if (w.press == 4) w.press_t.at(now) else 0));
@@ -7043,8 +8789,8 @@ fn drawSide(w: *Win, ctx: Id, th: *const Theme, dark: bool, key: bool, bg: Rgb, 
 
     // A folder Zag can't read, or one with nothing to list, says so in the
     // middle of the list.
-    if (tree.unreadable or rows.len == 0) {
-        const say = if (tree.unreadable) "Zag can't read this folder" else if (conf.show_hidden) "This folder is empty" else "No files to show here";
+    if (w.tree.unreadable or rows.len == 0) {
+        const say = if (w.tree.unreadable) "Zag can't read this folder" else if (conf.show_hidden) "This folder is empty" else "No files to show here";
         const line = uiLine(say, side_font, side_w - 32);
         defer if (line) |l| objc.CFRelease(l);
         _ = drawLineA(ctx, line, th.muted, 1, @round((side_w - lineW(line)) / 2), @round(lt + view_h / 2 - side_h + side_base));
@@ -7053,7 +8799,7 @@ fn drawSide(w: *Win, ctx: Id, th: *const Theme, dark: bool, key: bool, bg: Rgb, 
     // to row on a spring that settles without a bounce. It fades in where
     // the mouse comes in and fades out where it leaves.
     const hov_a = w.hov.a.at(now);
-    if (w.hov.row != null and w.hov.gen == tree_gen and w.hov.row.? < rows.len) {
+    if (w.hov.row != null and w.hov.gen == w.tree_gen and w.hov.row.? < rows.len) {
         const i = w.hov.row.?;
         const ty = f(i) * side_h - shiftOf(vs[0..vn], i);
         w.hov.follow(ty, hov_a < 0.05, now);
@@ -7062,10 +8808,10 @@ fn drawSide(w: *Win, ctx: Id, th: *const Theme, dark: bool, key: bool, bg: Rgb, 
 
     // The selection hops from row to row with a little bounce, and rides
     // along when folders above it open or close.
-    if (w.sel.gen != tree_gen or w.sel_id != w.focus.file.id) {
-        w.sel.gen = tree_gen;
+    if (w.sel.gen != w.tree_gen or w.sel_id != w.focus.file.id) {
+        w.sel.gen = w.tree_gen;
         w.sel_id = w.focus.file.id;
-        w.sel.row = if (cur) |c| tree.rowOf(c) else null;
+        w.sel.row = if (cur) |c| w.tree.rowOf(c) else null;
     }
     if (w.sel.row) |i| {
         const ty = f(i) * side_h - shiftOf(vs[0..vn], i);
@@ -7094,7 +8840,7 @@ fn drawSide(w: *Win, ctx: Id, th: *const Theme, dark: bool, key: bool, bg: Rgb, 
         drawRow(w, ctx, th, dark, i, y, turnOf(vs[0..vn], i), sh, now);
     }
     // A list cut short says so on a row after its last.
-    if (tree.truncated) {
+    if (w.tree.truncated) {
         const y = lt + f(rows.len) * side_h - sy - moved;
         if (y < lt + view_h) {
             if (side_more == null) side_more = uiLine("Too many files to list them all", side_font, side_w - 32);
@@ -7104,7 +8850,7 @@ fn drawSide(w: *Win, ctx: Id, th: *const Theme, dark: bool, key: bool, bg: Rgb, 
 
     // With the keys, the sidebar outlines the row they're on, and the
     // outline slides from row to row like the mouse's highlight.
-    const kc_row = if (w.side_key and w.side_cur_gen == tree_gen) w.side_cur else null;
+    const kc_row = if (w.side_key and w.side_cur_gen == w.tree_gen) w.side_cur else null;
     if (kc_row) |i| if (i < rows.len) {
         w.kc.row = i;
         w.kc.follow(f(i) * side_h - shiftOf(vs[0..vn], i), w.kc.a.at(now) < 0.05, now);
@@ -7120,7 +8866,7 @@ fn drawSide(w: *Win, ctx: Id, th: *const Theme, dark: bool, key: bool, bg: Rgb, 
     // drawn last so they stay on top. The one under the mouse lights like a
     // row, on its own highlight, so the rows' highlight stays under the pins.
     var stuck: [max_stuck]usize = undefined;
-    const nstuck = stuckRows(sy, vs[0..vn], &stuck);
+    const nstuck = stuckRows(w, sy, vs[0..vn], &stuck);
     if (w.hov_pin) |hp| w.pin_row = hp;
     w.pin_t.aim(if (w.hov_pin != null) 1 else 0, now);
     const pin_a = w.pin_t.at(now);
@@ -7129,7 +8875,7 @@ fn drawSide(w: *Win, ctx: Id, th: *const Theme, dark: bool, key: bool, bg: Rgb, 
     while (j > 0) {
         j -= 1;
         const a = stuck[j];
-        const y = pinnedY(a, j, sy, vs[0..vn]);
+        const y = pinnedY(w, a, j, sy, vs[0..vn]);
         objc.CGContextClearRect(ctx, .{ .y = y, .w = side_w, .h = side_h });
         fillA(ctx, bg, chromeAlpha(th, dark, w.z.x), 0, y, side_w, side_h);
         if (a == w.pin_row and pin_a > 0.01) sideHoverPill(ctx, th, dark, key, pin_a * fade, y);
@@ -7198,9 +8944,9 @@ fn fadeList(ctx: Id, bg: Rgb, a: f64, end: f64, h: f64, erase_only: bool) void {
 /// in a new window.
 fn sideClick(w: *Win, p: Point, flags: usize) void {
     const now = CACurrentMediaTime();
-    finishFolds(now);
+    finishFolds(w, now);
     var vs: [2]FoldView = undefined;
-    const vn = foldViews(tree.rows.items, now, &vs);
+    const vn = foldViews(w, now, &vs);
     const pin = pinnedAt(w, p.y, now, vs[0..vn]);
     const i = pin orelse listRow(w, p.y, now, vs[0..vn]) orelse return;
     // A pinned folder scrolls back to where its rows start.
@@ -7210,11 +8956,11 @@ fn sideClick(w: *Win, p: Point, flags: usize) void {
         w.side_t.aim(w.side_y, now);
         return redrawSide(w);
     }
-    const row = tree.rows.items[i];
+    const row = w.tree.rows.items[i];
     if (row.dir) {
         // A folder click hands the sidebar the keys, on that folder.
         sideFocus(w, i);
-        startFold(i);
+        startFold(w, i);
         return;
     }
     // A file opens when the mouse comes up, unless it's dragged to a card;
@@ -7223,7 +8969,7 @@ fn sideClick(w: *Win, p: Point, flags: usize) void {
         w.side_key = false;
         redrawSide(w);
     }
-    const path = std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ root.?, row.rel }, 0) catch return;
+    const path = std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ w.root.?, row.rel }, 0) catch return;
     const ix = rowIconX(row.depth);
     w.tdrag = .{ .from = null, .file = path, .cmd = flags & objc.cmd_key != 0, .down = p, .at = p, .grab = p.x - ix + tab_pad, .row = i };
 }
@@ -7235,17 +8981,17 @@ fn sideFocus(w: *Win, row: ?usize) void {
     w.side_key = true;
     if (row) |r| {
         w.side_cur = r;
-    } else if (w.side_cur == null or w.side_cur_gen != tree_gen) {
-        w.side_cur = w.sel.row orelse if (tree.rows.items.len > 0) @as(?usize, 0) else null;
+    } else if (w.side_cur == null or w.side_cur_gen != w.tree_gen) {
+        w.side_cur = w.sel.row orelse if (w.tree.rows.items.len > 0) @as(?usize, 0) else null;
     }
-    w.side_cur_gen = tree_gen;
+    w.side_cur_gen = w.tree_gen;
     redrawSide(w);
 }
 
 /// View > Focus Sidebar (⇧⌘E): the sidebar takes the keys, shown first if
 /// it was off.
 fn focusSidebar(d: *Doc) void {
-    if (root == null) return;
+    if (d.win.root == null) return;
     if (!conf.sidebar) flip(.sidebar);
     sideFocus(d.win, null);
 }
@@ -7263,30 +9009,30 @@ fn sideKey(w: *Win, ev: Id) bool {
     }
     if (msg(usize, ev, "modifierFlags", .{}) & (objc.cmd_key | objc.ctrl_key) != 0) return false;
     const now = CACurrentMediaTime();
-    finishFolds(now);
+    finishFolds(w, now);
     const code = msg(u16, ev, "keyCode", .{});
-    const rows = tree.rows.items;
+    const rows = w.tree.rows.items;
     if (code == 53 or rows.len == 0) {
         w.side_key = code != 53;
         redrawSide(w);
         return true;
     }
-    var i = @min(if (w.side_cur_gen == tree_gen) w.side_cur orelse 0 else 0, rows.len - 1);
+    var i = @min(if (w.side_cur_gen == w.tree_gen) w.side_cur orelse 0 else 0, rows.len - 1);
     switch (code) {
         126 => i -|= 1,
         125 => i = @min(i + 1, rows.len - 1),
         124 => if (rows[i].dir) {
-            if (!tree.isOpen(rows[i].rel)) startFold(i) else if (i + 1 < tree.rows.items.len and tree.rows.items[i + 1].depth > tree.rows.items[i].depth) {
+            if (!w.tree.isOpen(rows[i].rel)) startFold(w, i) else if (i + 1 < w.tree.rows.items.len and w.tree.rows.items[i + 1].depth > w.tree.rows.items[i].depth) {
                 i += 1;
             }
         },
-        123 => if (rows[i].dir and tree.isOpen(rows[i].rel)) startFold(i) else if (rows[i].depth > 0) {
+        123 => if (rows[i].dir and w.tree.isOpen(rows[i].rel)) startFold(w, i) else if (rows[i].depth > 0) {
             const want = rows[i].depth - 1;
             while (i > 0 and rows[i].depth != want) i -= 1;
         },
-        36, 76 => if (rows[i].dir) startFold(i) else {
+        36, 76 => if (rows[i].dir) startFold(w, i) else {
             var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ root.?, rows[i].rel }) catch return true;
+            const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ w.root.?, rows[i].rel }) catch return true;
             w.side_key = false;
             _ = open(path, w.focus);
             redrawSide(w);
@@ -7312,8 +9058,8 @@ fn sideKey(w: *Win, ev: Id) bool {
             }
         },
     }
-    w.side_cur = @min(i, tree.rows.items.len -| 1);
-    w.side_cur_gen = tree_gen;
+    w.side_cur = @min(i, w.tree.rows.items.len -| 1);
+    w.side_cur_gen = w.tree_gen;
     sideShowRow(w, w.side_cur.?);
     redrawSide(w);
     return true;
@@ -7324,10 +9070,10 @@ fn sideShowRow(w: *Win, i: usize) void {
     const view_h = msg(Rect, w.view, "bounds", .{}).h - listTop() - gap;
     const now = CACurrentMediaTime();
     var vs: [2]FoldView = undefined;
-    const vn = foldViews(tree.rows.items, now, &vs);
+    const vn = foldViews(w, now, &vs);
     const y = f(i) * side_h - shiftOf(vs[0..vn], i);
     var stuck: [max_stuck]usize = undefined;
-    const pinned = f(stuckRows(sideOffset(w, now), vs[0..vn], &stuck)) * side_h;
+    const pinned = f(stuckRows(w, sideOffset(w, now), vs[0..vn], &stuck)) * side_h;
     var to = w.side_y;
     if (y < w.side_y + pinned) to = y - pinned else if (y + side_h > w.side_y + view_h) to = y + side_h - view_h;
     to = @max(0, to);
@@ -7340,9 +9086,8 @@ fn sideShowRow(w: *Win, i: usize) void {
 // ---- text lines for the sidebar and status line ----
 
 /// The sidebar's text as CoreText lines in the system font, made on first
-/// draw: the folder's name, then one per tree row. Dropped when the tree or
-/// the font changes; drawing one costs no layout.
-var side_head: SideLine = .{};
+/// draw and kept in each window: the folder's name, then one per tree row.
+/// Dropped when the tree or the font changes; drawing one costs no layout.
 /// A row's whole name and its width, made once, and the name cut to the room
 /// it last had when it's wider than that: a width change remakes only a cut
 /// line.
@@ -7378,7 +9123,6 @@ const Mark = struct {
 
 const Bold = struct { line: SideLine = .{}, row: usize = 0, gen: u32 = 0 };
 
-var side_lines: std.ArrayList(SideLine) = .empty;
 /// The unsaved dot after a file's name, one line shared by every row.
 var side_dot: Id = null;
 /// The row after a list cut short, and the header's New badge.
@@ -7394,10 +9138,15 @@ fn clearLines(ls: []const *Id) void {
 
 fn dropSideLines() void {
     clearLines(&.{ &side_dot, &side_more, &new_badge });
-    for (wins.items) |w| for (&w.bold) |*b| b.line.clear();
-    side_head.clear();
-    for (side_lines.items) |*l| l.clear();
-    side_lines.clearRetainingCapacity();
+    for (wins.items) |w| dropWinLines(w);
+}
+
+/// Drops `w`'s sidebar lines: its folder's name, its rows and bold names.
+fn dropWinLines(w: *Win) void {
+    for (&w.bold) |*b| b.line.clear();
+    w.side_head.clear();
+    for (w.side_lines.items) |*l| l.clear();
+    w.side_lines.clearRetainingCapacity();
 }
 
 /// Drops the header's folder, status and active tab's name.
@@ -7413,6 +9162,13 @@ fn dropHead(d: *Doc) void {
 fn codepoints(s: []const u8) usize {
     var n: usize = 0;
     for (s) |c| n += @intFromBool(c & 0xC0 != 0x80);
+    return n;
+}
+
+/// `codepoints` of text `from..to`, read across the buffer's gap.
+fn codepointsIn(b: *const buffer.Buffer, from: usize, to: usize) usize {
+    var n: usize = 0;
+    for (b.rangeSlices(from, to)) |part| n += codepoints(part);
     return n;
 }
 
@@ -7445,8 +9201,7 @@ fn put(buf: []u8, n: *usize, comptime fmt: []const u8, args: anytype) void {
 /// line to crossfade from.
 fn statusLine(d: *Doc, room: f64, now: f64) void {
     const e = &d.file.ed;
-    const b = &e.buf;
-    const t = e.text();
+    const b = e.buf;
     const avail = @max(room, 0);
     const tabs = e.indent.len > 0 and e.indent[0] == '\t';
     const lang: []const u8 = if (d.file.lang_i) |i| syntax.languages[i].name else syntax.nameOf(d.file.lang);
@@ -7456,21 +9211,22 @@ fn statusLine(d: *Doc, room: f64, now: f64) void {
     lh_.update(e.eol);
     lh_.update(&.{e.tab_width});
     const look = lh_.final();
-    const at = [7]u64{ e.cur, e.anchor, b.changes, d.file.id, t.len, @intFromFloat(avail), look };
+    const at = [8]u64{ e.cur, e.anchor, b.changes, d.file.id, e.len(), @intFromFloat(avail), look, e.caretCount() };
     if (d.stat != null and std.mem.eql(u64, &at, &d.stat_at)) return;
     d.stat_at = at;
     var buf: [240]u8 = undefined;
     var n: usize = 0;
     var g: [32]u8 = undefined;
     const li = b.lineOf(e.cur);
-    put(&buf, &n, "Ln {d}, Col {d}", .{ li + 1, codepoints(t[b.lineStart(li)..e.cur]) + 1 });
+    put(&buf, &n, "Ln {d}, Col {d}", .{ li + 1, codepointsIn(b, b.lineStart(li), e.cur) + 1 });
     const ln_end = n;
+    if (e.hasMulti()) put(&buf, &n, "  ·  {d} carets", .{e.caretCount()});
     const s = e.sel();
     if (s[0] != s[1]) {
         const l1 = b.lineOf(s[1]);
         var lines = l1 - b.lineOf(s[0]) + 1;
         if (lines > 1 and s[1] == b.lineStart(l1)) lines -= 1;
-        const chars = codepoints(t[s[0]..s[1]]);
+        const chars = codepointsIn(b, s[0], s[1]);
         put(&buf, &n, "  ·  {s} character{s}, {d} line{s}", .{ grouped(&g, chars), if (chars == 1) "" else "s", lines, if (lines == 1) "" else "s" });
     }
     const words_on = switch (conf.word_count) {
@@ -7482,9 +9238,19 @@ fn statusLine(d: *Doc, room: f64, now: f64) void {
         const words = b.wordCount();
         put(&buf, &n, "  ·  {s} word{s}", .{ grouped(&g, words), if (words == 1) "" else "s" });
     }
-    const width: usize = if (tabs) e.tab_width else e.indent.len;
-    put(&buf, &n, "  ·  {s}  ·  {s}: {d}  ·  {s}", .{ lang, if (tabs) "Tabs" else "Spaces", width, if (e.eol.len == 2) "CRLF" else "LF" });
-    const kind = look ^ (@as(u64, d.file.id) << 2) ^ @as(u64, @intFromBool(s[0] != s[1])) ^ (@as(u64, @intFromBool(words_on)) << 1);
+    const width = e.tabWidth();
+    put(&buf, &n, "  ·  ", .{});
+    const lang_at = n;
+    put(&buf, &n, "{s}", .{lang});
+    const lang_end = n;
+    put(&buf, &n, "  ·  ", .{});
+    const ind_at = n;
+    put(&buf, &n, "{s}: {d}", .{ if (tabs) "Tabs" else "Spaces", width });
+    const ind_end = n;
+    put(&buf, &n, "  ·  ", .{});
+    const eol_at = n;
+    put(&buf, &n, "{s}", .{if (e.eol.len == 2) "CRLF" else "LF"});
+    const kind = look ^ (@as(u64, d.file.id) << 2) ^ @as(u64, @intFromBool(s[0] != s[1])) ^ (@as(u64, @intFromBool(words_on)) << 1) ^ (@as(u64, @intFromBool(e.hasMulti())) << 62);
     if (d.stat) |l| {
         if (kind != d.stat_kind) {
             if (d.stat_old) |o| objc.CFRelease(o);
@@ -7496,7 +9262,21 @@ fn statusLine(d: *Doc, room: f64, now: f64) void {
     d.stat_kind = kind;
     d.stat = uiLine(buf[0..n], path_font, avail);
     d.stat_w = lineW(d.stat);
-    d.stat_ln_w = if (d.stat) |l| CTLineGetOffsetForStringIndex(l, @intCast(ln_end), null) else 0;
+    // Where each part the strip takes clicks on runs, in points from its
+    // start; a part cut off with the ellipsis shrinks or goes.
+    const ends = [8]usize{ 0, ln_end, lang_at, lang_end, ind_at, ind_end, eol_at, n };
+    var xs: [8]f64 = @splat(0);
+    if (d.stat) |l| {
+        var prev: f64 = 0;
+        for (ends, &xs) |end, *x| {
+            x.* = std.math.clamp(CTLineGetOffsetForStringIndex(l, @intCast(buffer.utf16Units(buf[0..n], 0, end)), null), prev, d.stat_w);
+            prev = x.*;
+        }
+    }
+    d.stat_ln_r = .{ xs[0], xs[1] };
+    d.stat_lang_r = .{ xs[2], xs[3] };
+    d.stat_ind_r = .{ xs[4], xs[5] };
+    d.stat_eol_r = .{ xs[6], xs[7] };
 }
 
 // ---- drawing a window ----
@@ -7570,9 +9350,9 @@ fn draw(w: *Win, ctx: Id, dirty: Rect) void {
         side_w = @round(side_rest + side_stretch.x);
     }
     // A closing folder shuts once its rows have folded away.
-    finishFolds(now);
+    finishFolds(w, now);
     // The sidebar slides in and out, on the first draw it's just there.
-    const shown = sideShownAt(r.w);
+    const shown = sideShownAt(w, r.w);
     const want: f64 = if (shown) 1 else 0;
     const zen_to: f64 = if (conf.zen) 1 else 0;
     if (w.side_seen) {
@@ -7690,7 +9470,7 @@ fn draw(w: *Win, ctx: Id, dirty: Rect) void {
     // The sidebar, and the buttons by the traffic lights, each with a soft
     // highlight under the mouse.
     const hy = headY();
-    if (slid > 0.002 and root != null) {
+    if (slid > 0.002 and w.root != null) {
         if (hits(dirty, .{ .w = side_w * slid, .h = r.h })) {
             objc.CGContextSaveGState(ctx);
             objc.CGContextClipToRect(ctx, .{ .w = side_w * slid, .h = r.h });
@@ -7716,7 +9496,7 @@ fn draw(w: *Win, ctx: Id, dirty: Rect) void {
     // In zen it fades out with the lights, on the same spring. With the
     // sidebar on but the window too narrow to show it, the button dims.
     w.tog_dim.aim(if (conf.sidebar and !shown) 0.4 else 1, now);
-    if (root != null and la > 0.01) {
+    if (w.root != null and la > 0.01) {
         const ta = la * w.tog_dim.at(now);
         if (ta < 1) objc.CGContextSetAlpha(ctx, ta);
         hoverPill(ctx, th, w.hot_t[0].at(now), if (w.press == 1) down else 0, toggle_x, hy);
@@ -7734,7 +9514,7 @@ fn draw(w: *Win, ctx: Id, dirty: Rect) void {
     drawDrag(w, ctx, th, dark, now);
     const toasting = drawToast(w, ctx, th, r, now);
     busy = busy or w.drop_t.moving(now) or w.tog_dim.moving(now) or toasting;
-    const side_busy = w.side_t.moving(now) or foldsBusy(now) or !w.sel.s.settled() or w.sel.a.moving(now) or w.hot_t[1].moving(now) or !w.hov.s.settled() or w.hov.a.moving(now)
+    const side_busy = w.side_t.moving(now) or foldsBusy(w, now) or !w.sel.s.settled() or w.sel.a.moving(now) or w.hot_t[1].moving(now) or !w.hov.s.settled() or w.hov.a.moving(now)
         or dots_busy or (w.menu_card == null and w.menu_a.moving(now)) or (w.hot_t[0].moving(now) and toggleInSide(shown, slid)) or
         w.hot_t[2].moving(now) or w.pin_t.moving(now) or !w.kc.s.settled() or w.kc.a.moving(now);
     // Only the sidebar's strip moves when its rows' highlights are all that does.
@@ -7805,8 +9585,7 @@ const FindMarks = struct { cur: ?[2]usize, pop: f64, prev_a: f64, pills: []const
 fn findMarks(d: *Doc, s: [2]usize, finding: bool, now: f64) FindMarks {
     var cur_m: ?[2]usize = null;
     if (finding) {
-        const want = d.prompt.items;
-        if (s[1] - s[0] == want.len and editor.matches(d.file.ed.text(), s[0], want, find_opts.sensitive(want), find_opts.whole_word)) cur_m = s;
+        if (isMatch(d, d.prompt.items, s)) cur_m = s;
     } else if (d.mode == .edit and s[0] != s[1]) {
         const kept = if (d.cur_m) |h| h[0] == s[0] and h[1] == s[1] else false;
         if (d.jumped or kept) cur_m = s;
@@ -7847,6 +9626,10 @@ fn findMarks(d: *Doc, s: [2]usize, finding: bool, now: f64) FindMarks {
 /// the header. `win_key` says whether its window is key, and `many`
 /// whether the window has other cards, which lights the focused one's ring.
 fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many: bool, now: f64, resizing: bool) void {
+    // Another view of the text may have edited it since this card last drew.
+    d.file.ed.follow();
+    // The line marks of a comparison, worked out again after either side changed.
+    const marks: []const diff.LineKind = if (ensureDiff(&d.file)) |r| (if (d.file.diff_role == .old) r.old_marks else r.new_marks) else &.{};
     if (d.dark != dark or !std.mem.eql(f64, &d.caret_ink, &th.caret)) {
         d.dark = dark;
         // `moveCaret` colors the layer from this.
@@ -7868,7 +9651,7 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
     d.inked.aim(if (key) 1 else 0, now);
     const ka = d.inked.at(now);
     aimBand(d, now);
-    const b = &d.file.ed.buf;
+    const b = d.file.ed.buf;
     d.gut.aim(gutCols(d), now);
     d.gw = d.gut.at(now) * cw * zen_k;
     const here = caretRow(d) orelse {
@@ -7943,6 +9726,8 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
     var vis: [400]VRow = undefined;
     var vis_cut: [400]struct { byte: usize, col: usize } = undefined;
     var nvis: usize = 0;
+    const fo = &d.file.folds;
+    const folding = fo.folded.items.len > 0;
     if (first < last) {
         var i = lineOfRow(d, first);
         var sg = segN(d, b.line(i), first - rowOfLine(d, i));
@@ -7955,13 +9740,16 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
             if (sg.end < l.len) {
                 sg = nextSeg(d, l, sg);
             } else {
-                i += 1;
-                if (i >= b.lines()) break;
+                // The next line on show, past any fold.
+                const next = if (folding) fo.nextVisible(i, b.lines()) else i + 1;
+                if (next == i or next >= b.lines()) break;
+                i = next;
                 sg = segFrom(d, b.line(i), .{});
                 trail = if (conf.show_invisibles == .trailing) std.mem.trimEnd(u8, b.line(i), " \t\r").len else 0;
             }
         }
     }
+    shareTouched(&d.file);
     const wide_snap: WideSnap = .{
         .touched = b.touched,
         .touched_end = b.touched_end,
@@ -7997,6 +9785,20 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
         const bx1 = right + (@min(right, tx + f(conf.zen_columns + 1) * cw) - right) * zt;
         fillA(ctx, th.line, band_alpha, bx0, top_h + d.band.at(now) - d.vy, bx1 - bx0, lh);
     }
+    // A comparison tints its changed lines, with a bar at the card's edge:
+    // green for added, red for removed, amber for changed.
+    if (marks.len > 0) for (vis[0..nvis], first..) |v, row| {
+        if (v.line >= marks.len) continue;
+        const c: Rgb = switch (marks[v.line]) {
+            .equal => continue,
+            .added => .{ 0.18, 0.72, 0.35 },
+            .removed => .{ 0.85, 0.25, 0.25 },
+            .modified => .{ 0.85, 0.60, 0.12 },
+        };
+        const y = top_h + f(row) * lh - d.vy;
+        fillA(ctx, c, if (dark) 0.15 else 0.11, card.x, y, card.w, lh);
+        fillA(ctx, c, 0.9, card.x, y, 3, lh);
+    };
     objc.CGContextSaveGState(ctx);
     objc.CGContextClipToRect(ctx, .{ .x = clip_l, .y = card.y, .w = ox + f(cols) * cw - clip_l, .h = card.h });
 
@@ -8021,6 +9823,11 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
     const out_a = d.sel_out.at(now);
 
     const fm = findMarks(d, s, finding, now);
+    // Find's other matches among the rows on show, and the range a find in
+    // the selection keeps to, which tints faintly.
+    const spans: []const [2]usize = if (fm.pills.len > 0 and nvis > 0) visMatches(d, fm.pills, b.lineStart(vis[0].line), b.lineStop(vis[nvis - 1].line)) else &.{};
+    const in_range: ?[2]usize = if (d.mode == .find or d.mode == .replace) findRange(d) else null;
+    var span_at: usize = 0;
     flashWait(d, now);
     const flash_a = flashAlpha(d, now);
     // A selection in a card without the keys, or a window in the
@@ -8035,6 +9842,9 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
     }
     const br: ?[2]usize = if (d.mode == .edit and !has_sel and key) d.br else null;
     const tw = d.file.ed.tabWidth();
+    // The other carets' selections, in document order like the rows.
+    const extra = d.file.ed.extra.items;
+    var ex_at: usize = 0;
 
     // Backgrounds: indent guides, selection, flash, bracket marks, find matches.
     for (vis[0..nvis], first..) |v, row| {
@@ -8050,8 +9860,15 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
                 fillA(ctx, th.muted, if (contrast) 0.4 else 0.22, snapPx(ox + (f(c) - f(skip)) * cw + 1), y, 2 * hair(), lh);
             };
         }
+        if (in_range) |r| fillSpan(ctx, th.sel, 0.35 * sel_k, r, ls, l, sg, ox, skip, y);
         if (has_sel) fillSpan(ctx, th.sel, sel_a * sel_k, s, ls, l, sg, ox, skip, y);
         if (out_a > 0) fillSpan(ctx, th.sel, out_a * sel_k, d.sel_last, ls, l, sg, ox, skip, y);
+        while (ex_at < extra.len and @max(extra[ex_at].anchor, extra[ex_at].cur) <= ls + sg.start) ex_at += 1;
+        for (extra[ex_at..]) |c| {
+            const lo = @min(c.anchor, c.cur);
+            if (lo > ls + sg.end) break;
+            if (c.anchor != c.cur) fillSpan(ctx, th.sel, sel_k, .{ lo, @max(c.anchor, c.cur) }, ls, l, sg, ox, skip, y);
+        }
         if (flash_a > 0) for (d.flash[0..d.flash_n]) |fr| {
             if (fr[0] != fr[1]) {
                 fillSpan(ctx, th.caret, flash_a, fr, ls, l, sg, ox, skip, y);
@@ -8070,27 +9887,28 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
             pill(ctx, th.muted, if (contrast) 0.3 else 0.18, sp.x0 - 1, y + 2, sp.x1 - sp.x0 + 2, lh - 4, 3);
             fillA(ctx, th.caret, 0.7, sp.x0 + 1, snapPx(y + lh - 4), sp.x1 - sp.x0 - 2, 2 * hair());
         };
-        if (fm.pills.len > 0) {
+        if (spans.len > 0) {
             // Opening find on prefilled text fades the matches in, the nearest first.
             const dist = if (row > here.row) row - here.row else here.row - row;
             const m_a = std.math.clamp((now - d.stag_t0 - @min(stag_row * f(dist), stag_cap)) / fade_time, 0, 1) * fm.pills_a;
             // Each pill's column carries on from the last one's, and the scan
             // stops past the right edge, so a long unwrapped line costs one pass.
+            // A match over several rows draws its part on each.
             var at = sg.start;
             var col = sg.col;
-            var j = sg.start -| (fm.pills.len - 1);
-            const stop = @min(sg.end + fm.pills.len - 1, l.len);
-            while (j < sg.end and j + fm.pills.len <= l.len) {
-                const m_at = editor.nextMatch(l, fm.pills, j, stop, find_opts) orelse break;
-                if (m_at >= sg.end) break;
-                const lo = @max(m_at, sg.start);
-                const hi = @min(m_at + fm.pills.len, sg.end);
+            const row_lo = ls + sg.start;
+            const row_hi = ls + sg.end;
+            while (span_at < spans.len and spans[span_at][1] <= row_lo) span_at += 1;
+            for (spans[span_at..]) |m| {
+                if (m[0] >= row_hi) break;
+                const lo = @max(m[0], row_lo) - ls;
+                const hi = @min(m[1], row_hi) - ls;
+                if (hi <= lo) continue;
                 const c0 = editor.colOf(l, at, col, lo, tw);
                 col = editor.colOf(l, lo, c0, hi, tw);
                 at = hi;
                 if (c0 - sg.col > skip + cols) break;
-                if (col - sg.col + sg.ind + 1 >= skip and ls + m_at != s[0]) pill(ctx, th.match, match_alpha * m_a, ox + (f(c0 - sg.col + sg.ind) - f(skip)) * cw, y + 2, f(col - c0) * cw, lh - 4, 3);
-                j = m_at + fm.pills.len;
+                if (col - sg.col + sg.ind + 1 >= skip and m[0] != s[0]) pill(ctx, th.match, match_alpha * m_a, ox + (f(c0 - sg.col + sg.ind) - f(skip)) * cw, y + 2, f(col - c0) * cw, lh - 4, 3);
             }
         }
     }
@@ -8104,13 +9922,20 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
     k.tw = tw;
     k.invis = conf.show_invisibles;
     k.invis_ink = mixRgb(th.bg, th.muted, if (contrast) 0.8 else 0.55);
+    // The kinds cached last frame serve again when they're for the same
+    // lines on show, in order; a fold can skip lines between them.
     const reuse_kinds = reuse: {
         const cached = d.lex[0].lines.items;
-        if (nvis == 0 or cached.len != vis[nvis - 1].line - vis[0].line + 1) break :reuse false;
-        for (cached, 0..) |entry, j| {
-            if (entry.line != vis[0].line + j) break :reuse false;
+        if (nvis == 0) break :reuse false;
+        var j: usize = 0;
+        var prev: usize = std.math.maxInt(usize);
+        for (vis[0..nvis]) |v| {
+            if (v.line == prev) continue;
+            prev = v.line;
+            if (j >= cached.len or cached[j].line != v.line) break :reuse false;
+            j += 1;
         }
-        break :reuse true;
+        break :reuse j == cached.len;
     };
     if (!reuse_kinds) {
         std.mem.swap(Kinds, &d.lex[0], &d.lex[1]);
@@ -8192,6 +10017,10 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
         k.flush();
         objc.CGContextRestoreGState(ctx);
     }
+    if (folding) drawFoldPills(d, &k, ctx, th, vis[0..nvis], first, ox, skip);
+    // The other carets draw into the page in the caret's shape: solid in the
+    // card with the keys, dim hollow boxes elsewhere. Only the first one blinks.
+    if (d.mode == .edit and !d.closing and nvis > 0 and d.file.ed.hasMulti()) drawCarets(d, ctx, th, key, .{ first, first + nvis }, tx);
     objc.CGContextRestoreGState(ctx);
     // The gutter and prompt draw with this ink too, without marks.
     k.invis = .none;
@@ -8256,6 +10085,9 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
             }
         }
         d.stat_x = @round(sr - d.stat_w);
+        // The part under the mouse sits on a faint pill: a click opens it.
+        const hr = statRange(d, d.stat_hov);
+        if (hr[1] > hr[0]) pill(ctx, th.fg, 0.06 * stat_a, d.stat_x + hr[0] - 6, card.y + card.h - strip_h + 3, hr[1] - hr[0] + 12, strip_h - 6, (strip_h - 6) / 2);
         paintLine(ctx, d.stat, th.muted, sa * xf, d.stat_x, sy);
     } else d.stat_x = -1;
 
@@ -8277,11 +10109,55 @@ fn drawPane(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, many:
     }
 }
 
+/// The carets after the first on screen rows `rows`, which start at `tx`.
+fn drawCarets(d: *Doc, ctx: Id, th: *const Theme, active: bool, rows: [2]usize, tx: f64) void {
+    const e = &d.file.ed;
+    const b = e.buf;
+    const tw = e.tabWidth();
+    const from = b.lineStart(lineOfRow(d, rows[0]));
+    const c = th.caret;
+    for (e.extra.items) |k| {
+        if (k.cur < from) continue;
+        // A caret inside a fold doesn't show.
+        if (d.file.folds.folded.items.len > 0 and d.file.folds.isHidden(b.lineOf(k.cur))) continue;
+        const rc = rowColOf(d, k.cur);
+        if (rc.row >= rows[1]) break;
+        if (rc.row < rows[0]) continue;
+        const i = b.lineOf(k.cur);
+        const l = b.line(i);
+        const p = k.cur - b.lineStart(i);
+        // A block, underline or hollow caret covers both cells of a wide character.
+        const wide = cw * f(if (p < l.len and l[p] != '\t') editor.cells(l, p, 0, tw).w else 1);
+        const x = tx + f(rc.col) * cw - 1 - d.vx;
+        const y = top_h + f(rc.row) * lh + 2 - d.vy;
+        if (!active) {
+            const bw = @max(@as(f64, 1), 2 * hair());
+            const r: Rect = .{ .x = snapPx(x + 1), .y = snapPx(y), .w = snapPx(wide), .h = snapPx(lh - 4) };
+            objc.CGContextSetRGBFillColor(ctx, c[0], c[1], c[2], 0.5);
+            CGContextAddRect(ctx, r);
+            CGContextAddRect(ctx, .{ .x = r.x + bw, .y = r.y + bw, .w = r.w - 2 * bw, .h = r.h - 2 * bw });
+            objc.CGContextEOFillPath(ctx);
+            continue;
+        }
+        const r: Rect = switch (conf.caret_style) {
+            .bar => .{ .x = x, .y = y, .w = conf.caret_width, .h = lh - 4 },
+            .block => .{ .x = x + 1, .y = y, .w = wide, .h = lh - 4 },
+            .underline => .{ .x = x + 1, .y = y + lh - 6, .w = wide, .h = 2 },
+        };
+        // A block caret is see-through, so the letter under it shows.
+        fillA(ctx, c, if (conf.caret_style == .block) 0.45 else 1, snapPx(r.x), snapPx(r.y), snapPx(r.w), snapPx(r.h));
+    }
+}
+
 // Line numbers stay beside the text and dim with Focus. The caret's line
 // keeps its brighter number while a prompt is open. Wrapped rows carry a
-// faint ↳ instead of a number.
+// faint ↳ instead of a number. A shut fold's line has a chevron between its
+// number and its text, and so does a line that starts a block while the
+// mouse is on its number.
 fn drawGutter(d: *Doc, k: *Ink, th: *const Theme, vis: []const VRow, first: usize, here_row: usize, tx: f64) void {
-    const b = &d.file.ed.buf;
+    const b = d.file.ed.buf;
+    const shut = &d.file.folds;
+    const dark = isDark(d.win);
     const fo = k.focus;
     k.focus = null;
     const ga = std.math.clamp(d.gw / (3.5 * cw), 0, 1);
@@ -8318,9 +10194,184 @@ fn drawGutter(d: *Doc, k: *Ink, th: *const Theme, vis: []const VRow, first: usiz
                 ink = mixRgb(th.bg, ink, fc.dim(fc.new[0] <= le and fc.new[1] > ls, fc.old[0] <= le and fc.old[1] > ls));
             }
             _ = k.text(num, null, th, ink, right - f(num.len) * cw, y, 0, num.len);
+            const folded = shut.folded.items.len > 0 and shut.isFolded(v.line);
+            if (folded or v.line == d.fold_hov) gfx.drawIconIn(k.ctx, icon(if (folded) .closed else .opened, dark, th), right + 0.75 * cw - 6, y - baseline, 12, lh, ga * @as(f64, if (folded) 1 else 0.8));
         }
         k.flush();
     }
+}
+
+/// The shut fold that starts at line `i`, if there is one.
+fn shutAt(fo: *const fold.Folds, i: usize) ?fold.Range {
+    for (fo.folded.items) |r| {
+        if (r.start == i) return r;
+        if (r.start > i) break;
+    }
+    return null;
+}
+
+/// What a shut fold's pill says: how many lines it hides.
+fn foldLabel(buf: *[32]u8, r: fold.Range) []const u8 {
+    const n = r.end - r.start;
+    return std.fmt.bufPrint(buf, "… {d} line{s}", .{ n, if (n == 1) "" else "s" }) catch "…";
+}
+
+/// Where a shut fold's pill starts on row `s` of its first line `l`, in
+/// columns from the text's left edge: a cell past the line's end.
+fn pillCol(l: []const u8, s: Seg) usize {
+    return editor.colOf(l, s.start, s.col, l.len, s.tw) - s.col + s.ind + 1;
+}
+
+/// After each shut fold's first line on show, a faint pill saying how many
+/// lines it hides; a click on it opens the fold.
+fn drawFoldPills(d: *Doc, k: *Ink, ctx: Id, th: *const Theme, vis: []const VRow, first: usize, ox: f64, skip: usize) void {
+    const b = d.file.ed.buf;
+    const focus_was = k.focus;
+    const invis_was = k.invis;
+    k.focus = null;
+    k.invis = .none;
+    defer {
+        k.focus = focus_was;
+        k.invis = invis_was;
+    }
+    for (vis, first..) |v, row| {
+        const l = b.line(v.line);
+        if (v.seg.end < l.len) continue;
+        const r = shutAt(&d.file.folds, v.line) orelse continue;
+        var nb: [32]u8 = undefined;
+        const label = foldLabel(&nb, r);
+        const cells = codepoints(label);
+        const x = ox + (f(pillCol(l, v.seg)) - f(skip)) * cw;
+        const y = top_h + f(row) * lh - d.vy;
+        pill(ctx, th.muted, if (contrast) 0.26 else 0.16, x - 0.5 * cw, y + 3, f(cells + 1) * cw, lh - 6, (lh - 6) / 2);
+        _ = k.text(label, null, th, th.muted, x, y + baseline, 0, cells);
+    }
+    k.flush();
+}
+
+/// Shuts block `r`, unless it's shut already. A caret or selection end it
+/// would hide moves to the end of its first line.
+fn shutFold(d: *Doc, r: fold.Range) void {
+    const fo = &d.file.folds;
+    if (fo.isFolded(r.start)) return;
+    _ = fo.toggle(gpa, r) catch return;
+    const e = &d.file.ed;
+    const b = e.buf;
+    const at = b.lineOf(e.cur);
+    const from = b.lineOf(e.anchor);
+    if ((at > r.start and at <= r.end) or (from > r.start and from <= r.end)) e.moveTo(b.lineEnd(r.start), false);
+    foldsMoved(d);
+}
+
+/// Opens the fold shut at line `i`, or shuts the block that starts there.
+fn toggleFoldAt(d: *Doc, i: usize) void {
+    const fo = &d.file.folds;
+    if (shutAt(fo, i)) |r| {
+        _ = fo.toggle(gpa, r) catch {};
+        return foldsMoved(d);
+    }
+    shutFold(d, fold.rangeAt(d.file.ed.buf, i, d.file.lang.markdown, d.file.ed.tabWidth()) orelse return);
+}
+
+/// The block that starts at line `i`, or else the nearest one starting on a
+/// line on show above it that runs past it, looking a thousand lines up at
+/// most since each look scans down from its line.
+fn blockAround(d: *Doc, i: usize) ?fold.Range {
+    const b = d.file.ed.buf;
+    const fo = &d.file.folds;
+    const md = d.file.lang.markdown;
+    const tw = d.file.ed.tabWidth();
+    if (fold.rangeAt(b, i, md, tw)) |r| return r;
+    var j = i;
+    while (j > 0 and i - j < 1000) {
+        j -= 1;
+        if (fo.isHidden(j) or fo.isFolded(j)) continue;
+        if (fold.rangeAt(b, j, md, tw)) |r| if (r.end >= i) return r;
+    }
+    return null;
+}
+
+const FoldOp = enum { toggle, shut, open };
+
+/// View > Folding's Toggle Fold, Fold and Unfold: the fold shut at the
+/// caret's line, or, to shut, the nearest block around the caret.
+fn foldCmd(d: *Doc, op: FoldOp) void {
+    if (!layout(d)) return;
+    const fo = &d.file.folds;
+    const line = d.file.ed.buf.lineOf(d.file.ed.cur);
+    if (shutAt(fo, line)) |r| {
+        if (op == .shut) return;
+        _ = fo.toggle(gpa, r) catch {};
+        foldsMoved(d);
+        return reveal(d);
+    }
+    if (op == .open) return toast(d.win, "nothing folded here");
+    shutFold(d, blockAround(d, line) orelse return toast(d.win, "nothing to fold here"));
+    reveal(d);
+}
+
+/// View > Folding > Fold All: every block shuts, and the caret goes up to
+/// the first line of the outermost one that hides it.
+fn foldAll(d: *Doc) void {
+    if (!layout(d)) return;
+    const fo = &d.file.folds;
+    const e = &d.file.ed;
+    const b = e.buf;
+    fo.clear();
+    fold.collectAll(gpa, b, d.file.lang.markdown, e.tabWidth(), &fo.folded) catch {};
+    foldsMoved(d);
+    if (fo.folded.items.len == 0) return toast(d.win, "nothing to fold");
+    const at = b.lineOf(e.cur);
+    const top = fo.visibleLineFor(at);
+    if (top != at or fo.isHidden(b.lineOf(e.anchor))) e.moveTo(b.lineEnd(top), false);
+    reveal(d);
+}
+
+/// View > Folding > Unfold All.
+fn unfoldAll(d: *Doc) void {
+    if (!layout(d)) return;
+    if (d.file.folds.folded.items.len == 0) return;
+    d.file.folds.clear();
+    foldsMoved(d);
+    reveal(d);
+}
+
+/// A click on a fold's chevron beside the line numbers or on a shut fold's
+/// pill, at `p` in the pane: the fold opens or shuts. False for a click
+/// anywhere else.
+fn foldClick(d: *Doc, p: Point) bool {
+    if (!layout(d)) return false;
+    const b = d.file.ed.buf;
+    const fo = &d.file.folds;
+    const row = rowAt(d, p);
+    const i = lineOfRow(d, row);
+    const tx = gap + padL(d);
+    if (d.gw >= cw and row == rowOfLine(d, i) and p.x >= tx - 1.5 * cw and p.x < tx - 0.25 * cw) {
+        if (!fo.isFolded(i) and fold.rangeAt(b, i, d.file.lang.markdown, d.file.ed.tabWidth()) == null) return false;
+        toggleFoldAt(d, i);
+        return true;
+    }
+    const r = shutAt(fo, i) orelse return false;
+    const l = b.line(i);
+    const s = segOf(d, l, l.len);
+    if (row != rowOfLine(d, i) + s.k) return false;
+    var nb: [32]u8 = undefined;
+    const x = tx + f(pillCol(l, s)) * cw - d.vx;
+    if (p.x < x - 0.5 * cw or p.x >= x + (f(codepoints(foldLabel(&nb, r))) + 0.5) * cw) return false;
+    toggleFoldAt(d, i);
+    return true;
+}
+
+/// The line whose chevron shows with the mouse at `p` in the line numbers:
+/// one that starts a block or a shut fold, else none (maxInt).
+fn foldHover(d: *Doc, p: Point) usize {
+    const none = std.math.maxInt(usize);
+    if (!layout(d)) return none;
+    const row = rowAt(d, p);
+    const i = lineOfRow(d, row);
+    if (row != rowOfLine(d, i)) return none;
+    if (d.file.folds.isFolded(i)) return i;
+    return if (fold.rangeAt(d.file.ed.buf, i, d.file.lang.markdown, d.file.ed.tabWidth()) != null) i else none;
 }
 
 // The bars' hold costs no frames; drawPane arms a one-shot timer for its end.
@@ -8333,7 +10384,7 @@ fn lineWide(l: []const u8, tw: usize) usize {
 }
 
 fn scanWide(d: *Doc, from: usize, to: usize, tw: usize) void {
-    const b = &d.file.ed.buf;
+    const b = d.file.ed.buf;
     for (from..to) |i| {
         const w = lineWide(b.line(i), tw);
         if (w > d.wide) {
@@ -8354,7 +10405,7 @@ fn drawBar(d: *Doc, ctx: Id, th: *const Theme, card: Rect, snap: WideSnap, now: 
         d.wide_chg = std.math.maxInt(u64);
         d.hmax = 0;
     } else {
-        const b = &d.file.ed.buf;
+        const b = d.file.ed.buf;
         const tw = d.file.ed.tabWidth();
         if (d.wide_chg != b.changes or d.wide_id != d.file.id or d.wide_tw != tw) {
             const prev_chg = d.wide_chg;
@@ -8442,16 +10493,20 @@ fn drawBar(d: *Doc, ctx: Id, th: *const Theme, card: Rect, snap: WideSnap, now: 
 fn drawPanel(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, card: Rect, now: f64) void {
     // The list rides the prompt band's top edge as it slides.
     const by = edgeAt(d, now);
-    const want_ph: f64 = if (listing(d) != null) f(panelRows(d)) * prow + 2 * ppad else 0;
+    const want_ph: f64 = if (hasList(d)) f(panelRows(d)) * prow + 2 * ppad else 0;
     d.panel.aim(want_ph, now);
     const ph = d.panel.at(now);
-    const closing = listing(d) == null;
-    // The rows and highlight stay as they were while the panel slides shut.
+    const closing = !hasList(d);
+    // The rows and highlight stay as they were while the panel slides shut;
+    // once it's shut, Find in Folder's matches and the symbols go.
     if (closing and ph <= 0.5) {
         d.pick_live = false;
         d.pick_s.snap(d.pick_s.to);
         d.pe.phover = null;
+        folderReset(d);
+        if (d.syms.items.len > 0) symReset(d);
     }
+    const n = listN(d);
     if (ph > 0.5) {
         const px = card.x + 6;
         const pw = card.w - 12;
@@ -8481,18 +10536,19 @@ fn drawPanel(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, card
         if (d.pe.phover) |h| d.phov_row = h;
         d.phov_t.aim(if (d.pe.phover != null and !closing) 1 else 0, now);
         const hov_a = d.phov_t.at(now);
-        if (hov_a > 0.01 and d.phov_row < d.npicks and d.phov_row != d.pick) pill(ctx, th.fg, (if (contrast) @as(f64, 0.1) else 0.05) * hov_a, px + 6, top + f(d.phov_row) * prow - scroll, pw - 12, prow, 6);
+        if (hov_a > 0.01 and d.phov_row < n and d.phov_row != d.pick) pill(ctx, th.fg, (if (contrast) @as(f64, 0.1) else 0.05) * hov_a, px + 6, top + f(d.phov_row) * prow - scroll, pw - 12, prow, 6);
         // The first rows fade in a step apart; rows that changed under the
         // typing crossfade from what was there, and rows that came or went
         // fade in or out in place. A fresh open starts its rows after the
-        // picks were made, so it never crosses.
+        // picks were made, so it never crosses. Only quick open's and the
+        // palette's picks crossfade.
         const swap = std.math.clamp((now - d.pick_t0) / xfade_time, 0, 1);
-        const crossing = swap < 1 and d.rows_t0 < d.pick_t0;
-        if (d.npicks > 0 or (crossing and d.prev_n > 0)) {
-            const keep: f64 = if (d.npicks > 0) 1 else 1 - swap;
+        const crossing = d.list_kind == .picks and swap < 1 and d.rows_t0 < d.pick_t0;
+        if (n > 0 or (crossing and d.prev_n > 0)) {
+            const keep: f64 = if (n > 0) 1 else 1 - swap;
             selFill(ctx, th, dark, win_key, keep, px + 6, top + d.pick_s.step(now) - scroll, pw - 12, prow, 6);
         } else d.pick_s.snap(d.pick_s.to);
-        const shown = if (crossing) @max(d.npicks, d.prev_n) else d.npicks;
+        const shown = if (crossing) @max(n, d.prev_n) else n;
         // Only the rows the scroll shows draw, and one more while it glides.
         const first = @min(@as(usize, @intFromFloat(@max(@floor(scroll / prow), 0))), shown);
         const upto = @min(shown, first + list_rows + 1);
@@ -8502,11 +10558,11 @@ fn drawPanel(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, card
             const t = std.math.clamp((now - d.rows_t0 - lag) / row_fade, 0, 1);
             const a = t * t * (3 - 2 * t);
             const rise = (1 - a) * 2;
-            if (i >= d.npicks) {
+            if (i >= n) {
                 panelRow(ctx, d, th, dark, d.prev_picks[i], px + 14, px + pw - 14, y, a * (1 - swap), rise);
                 continue;
             }
-            const p = d.picks[i];
+            const p = listItem(d, i);
             if (crossing and i >= d.prev_n) {
                 panelRow(ctx, d, th, dark, p, px + 14, px + pw - 14, y, a * swap, rise);
             } else if (crossing and d.prev_picks[i] != p) {
@@ -8514,15 +10570,14 @@ fn drawPanel(d: *Doc, ctx: Id, th: *const Theme, dark: bool, win_key: bool, card
                 panelRow(ctx, d, th, dark, p, px + 14, px + pw - 14, y, a * swap, rise);
             } else panelRow(ctx, d, th, dark, p, px + 14, px + pw - 14, y, a, rise);
         }
-        // No match leaves one dim row, so the panel keeps a row's height. It
-        // fades in as the rows it replaces fade out, and out as rows return.
-        if (d.npicks == 0 or (crossing and d.prev_none)) {
-            const lone: f64 = if (d.npicks > 0) 1 - swap else if (crossing and !d.prev_none) swap else 1;
+        // An empty list leaves one dim row saying why, so the panel keeps a
+        // row's height. It fades in as the rows it replaces fade out, and out
+        // as rows return.
+        if (n == 0 or (crossing and d.prev_none)) {
+            const lone: f64 = if (n > 0) 1 - swap else if (crossing and !d.prev_none) swap else 1;
             const t = std.math.clamp((now - d.rows_t0) / row_fade, 0, 1);
             const a = t * t * (3 - 2 * t);
-            if (!d.palette and (quick_busy or quick == null)) {
-                _ = rowText(ctx, if (quick_busy) "Scanning files…" else "Couldn't load files", panel_font, mixRgb(th.panel, th.muted, a * lone), px + 14, top + (1 - a) * 2, 1e5);
-            } else panelNone(ctx, th, px + 14, top, a * lone, (1 - a) * 2);
+            panelNone(ctx, d, th, px + 14, top, a * lone, (1 - a) * 2);
         }
         objc.CGContextRestoreGState(ctx);
     }
@@ -8571,9 +10626,11 @@ fn drawPrompt(d: *Doc, ctx: Id, th: *const Theme, k: *Ink, card: Rect, ka: f64, 
         var g: [32]u8 = undefined;
         const lines = d.file.ed.buf.lines();
         const tally: []const u8 = switch (d.mode) {
-            .find, .replace => if (finding) foundTally(&buf, d.found) else "",
+            .find, .replace => if (!finding) "" else if (d.find_bad_regex) "invalid regex" else foundTally(&buf, d.found),
             .line => std.fmt.bufPrint(&buf, "of {s} line{s}", .{ grouped(&g, lines), if (lines == 1) "" else "s" }) catch "",
             .open, .command => listTally(d, &buf),
+            .folder_find => folderTally(d, &buf),
+            .symbol => symTally(d, &buf),
             .edit => "",
         };
         d.held_n = copyTrunc(&d.held_tally, tally).len;
@@ -8610,36 +10667,52 @@ fn drawPrompt(d: *Doc, ctx: Id, th: *const Theme, k: *Ink, card: Rect, ka: f64, 
     const which = d.held_which;
     const findish = mode == .find or mode == .replace;
     var right = card.x + card.w - pad_x;
-    // Find's pills sit at the right end: match case, then whole word.
-    if (findish) {
-        var moved = false;
-        var px = right;
-        for ([_]u1{ 1, 0 }) |t| {
-            const on = if (t == 0) find_opts.case_mode == .sensitive else find_opts.whole_word;
-            d.tog_t[t].aim(if (on) 1 else 0, now);
-            const lit = std.math.clamp(d.tog_t[t].at(now), 0, 1);
-            const w = 2 * cw + 10;
-            px -= w;
-            const h = lh - 2;
-            const y = band_y + (barH() - h) / 2;
-            pill(ctx, th.caret, (if (contrast) @as(f64, 0.3) else 0.18) * lit, px, y, w, h, 5);
-            ring(ctx, th.muted, (if (contrast) @as(f64, 0.7) else 0.4) * (1 - lit), px, y, w, h, 5);
-            _ = k.text(if (t == 0) "Aa" else "\\b", null, th, mixRgb(th.muted, th.caret, lit), px + 5, ty, 0, 2);
-            if (prompting and (d.tog_x[t][0] != px or d.tog_x[t][1] != w)) {
-                d.tog_x[t] = .{ px, w };
-                moved = true;
-            }
-            px -= 4;
+    // Find's pills sit at the right end: in selection, regular expression,
+    // whole word, then match case. Find in Folder has the last two.
+    const shown_pills: []const u2 = switch (mode) {
+        .find, .replace => &.{ 3, 2, 1, 0 },
+        .folder_find => &.{ 1, 0 },
+        else => &.{},
+    };
+    var moved = false;
+    var px = right;
+    for (shown_pills) |t| {
+        const on = switch (t) {
+            0 => find_opts.case_mode == .sensitive,
+            1 => find_opts.whole_word,
+            2 => find_opts.regex,
+            3 => d.find_in_sel,
+        };
+        d.tog_t[t].aim(if (on) 1 else 0, now);
+        const lit = std.math.clamp(d.tog_t[t].at(now), 0, 1);
+        const label_cols = codepoints(pill_labels[t]);
+        const w = f(label_cols) * cw + 10;
+        px -= w;
+        const h = lh - 2;
+        const y = band_y + (barH() - h) / 2;
+        pill(ctx, th.caret, (if (contrast) @as(f64, 0.3) else 0.18) * lit, px, y, w, h, 5);
+        ring(ctx, th.muted, (if (contrast) @as(f64, 0.7) else 0.4) * (1 - lit), px, y, w, h, 5);
+        _ = k.text(pill_labels[t], null, th, mixRgb(th.muted, th.caret, lit), px + 5, ty, 0, label_cols);
+        if (prompting and (d.tog_x[t][0] != px or d.tog_x[t][1] != w)) {
+            d.tog_x[t] = .{ px, w };
+            moved = true;
         }
-        right = px - 2 * cw;
-        if (moved) msg(void, d.win.window, "invalidateCursorRectsForView:", .{d.win.view});
-    } else if (prompting) d.tog_x = @splat(.{ 0, 0 });
+        px -= 4;
+    }
+    if (shown_pills.len > 0) right = px - 2 * cw;
+    // Pills this prompt doesn't show take no clicks.
+    if (prompting) for (&d.tog_x, 0..) |*tx_w, t| {
+        if (tx_w[1] == 0 or std.mem.indexOfScalar(u2, shown_pills, @intCast(t)) != null) continue;
+        tx_w.* = .{ 0, 0 };
+        moved = true;
+    };
+    if (moved) msg(void, d.win.window, "invalidateCursorRectsForView:", .{d.win.view});
     // The tally, tinted when nothing matches. For a moment after find wraps,
     // "wrapped" crossfades in over it.
     const tally = d.held_tally[0..d.held_n];
     const tally_cols = codepoints(tally);
     const wa = if (findish) wrapAlpha(d, now) else 0;
-    const tally_ink = if (d.nomatch) mixRgb(th.muted, th.caret, 0.8) else th.muted;
+    const tally_ink = if (findish and d.find_bad_regex) th.caret else if (d.nomatch) mixRgb(th.muted, th.caret, 0.8) else th.muted;
     if (wa < 1) _ = k.text(tally, null, th, mixRgb(th.bg, tally_ink, 1 - wa), right - f(tally_cols) * cw + shake, ty, 0, 64);
     if (wa > 0) _ = k.text("wrapped", null, th, mixRgb(th.bg, th.caret, wa), right - 7 * cw, ty, 0, 8);
     const kept_cols = if (wa > 0) @max(tally_cols, 7) else tally_cols;
@@ -8657,6 +10730,8 @@ fn drawPrompt(d: *Doc, ctx: Id, th: *const Theme, k: *Ink, card: Rect, ka: f64, 
         .find, .replace => "find",
         .line => "line",
         .command => "run",
+        .folder_find => "folder",
+        .symbol => "symbol",
         else => "open",
     };
     // In replace only the label of the field taking typing is lit.
@@ -8727,8 +10802,8 @@ fn drawPrompt(d: *Doc, ctx: Id, th: *const Theme, k: *Ink, card: Rect, ka: f64, 
 /// narrows the list, else "3 of 4,512 files" or commands.
 fn listTally(d: *const Doc, buf: []u8) []const u8 {
     if (d.mode == .open and d.npicks == 0) {
-        if (quick_busy) return "scanning files…";
-        if (quick == null) return "couldn't load files";
+        if (d.win.quick_busy) return "scanning files…";
+        if (d.win.quick == null) return "couldn't load files";
     }
     if (d.npicks == 0) return "no matches";
     const all = (listing(d) orelse return "").len;
@@ -8747,19 +10822,22 @@ fn wrapAlpha(d: *const Doc, now: f64) f64 {
 
 /// While find is open, a thin tick for each row with a match along the
 /// card's right edge, where the scroll bar runs, and the current match's in
-/// the accent. Found again when the search, its rules, the text or the
-/// rows change; `a` fades them with the band.
+/// the accent. Found again when the search, its rules, its range, the text
+/// or the rows change; `a` fades them with the band.
 fn drawTicks(d: *Doc, ctx: Id, th: *const Theme, card: Rect, q: []const u8, cur: ?[2]usize, a: f64) void {
     if (q.len == 0 or a < 0.01) return;
     const rows = totalRows(d);
+    const range = findRange(d);
     var h = std.hash.Fnv1a_64.init();
     h.update(q);
-    h.update(&.{ @as(u8, @intFromEnum(find_opts.case_mode)), @as(u8, @intFromBool(find_opts.whole_word)) });
+    h.update(&optsKey());
+    if (range) |r| h.update(std.mem.asBytes(&r));
     h.update(std.mem.asBytes(&d.file.ed.buf.changes));
     h.update(std.mem.asBytes(&rows));
+    h.update(std.mem.sliceAsBytes(d.file.folds.folded.items));
     h.update(std.mem.asBytes(&d.file.id));
     const tw = d.file.ed.tabWidth();
-    h.update(std.mem.asBytes(&d.file.ed.buf.wraps_cols));
+    h.update(std.mem.asBytes(&d.wraps_cols));
     h.update(std.mem.asBytes(&tw));
     h.update(&.{ @as(u8, @intFromBool(wrapping())), @as(u8, @intFromBool(conf.hanging_indent)) });
     const key = h.final();
@@ -8767,14 +10845,9 @@ fn drawTicks(d: *Doc, ctx: Id, th: *const Theme, card: Rect, q: []const u8, cur:
         d.ticks_key = key;
         d.ticks.clearRetainingCapacity();
         const t = d.file.ed.text();
-        var from: usize = 0;
-        while (d.ticks.items.len < max_ticks) {
-            const p = editor.nextMatch(t, q, from, t.len, find_opts) orelse break;
-            const r: u32 = @intCast(rowOf(d, p));
-            const n = d.ticks.items.len;
-            if (n == 0 or d.ticks.items[n - 1] != r) d.ticks.append(gpa, r) catch break;
-            from = p + q.len;
-        }
+        const r = range orelse [2]usize{ 0, t.len };
+        var sink: TickSink = .{ .d = d };
+        eachMatch(t, q, r[0], r[1], &sink) catch {};
     }
     if (d.ticks.items.len == 0) return;
     const y0 = top_h + 2;
@@ -8838,7 +10911,7 @@ fn drawHint(d: *Doc, ctx: Id, th: *const Theme, k: *Ink, card: Rect, now: f64) v
     const rd = recentFolders();
     for (0..@min(msg(usize, rd, "count", .{}), 3)) |i| {
         const p = objc.utf8(msg(Id, rd, "objectAtIndex:", .{i}));
-        if (root) |r| if (std.mem.eql(u8, p, r)) continue;
+        if (d.win.root) |r| if (std.mem.eql(u8, p, r)) continue;
         recent[nrecent] = .{ .path = p, .act = .{ .folder = @intCast(i) } };
         nrecent += 1;
     }
@@ -8976,7 +11049,7 @@ fn drawHeader(d: *Doc, ctx: Id, th: *const Theme, k: *Ink, dark: bool, ka: f64, 
         fill(ctx, th.bg, card.x, card.y + head_h + hair(), card.w, top_h - gap - head_h - hair());
         const right = card.x + card.w - 10;
         objc.CGContextClipToRect(ctx, .{ .x = card.x, .y = card.y, .w = @max(right - card.x, 0), .h = head_h });
-        drawTabs(d, ctx, th, k, dark, ka, tabsX(card.x + d.org.x, d.org.y < 1) - d.org.x, right, now);
+        drawTabs(d, ctx, th, k, dark, ka, tabsX(d.win, card.x + d.org.x, d.org.y < 1) - d.org.x, right, now);
         if (zt > 0.001) objc.CGContextEndTransparencyLayer(ctx);
     }
 }
@@ -9030,7 +11103,7 @@ fn toolRect(which: gfx.Icon) Rect {
 /// The sidebar button by the traffic lights, or the + at the sidebar's
 /// top right, under `p` in the view: anywhere on its capsule.
 fn toolAt(w: *const Win, p: Point) ?gfx.Icon {
-    if (conf.zen or root == null) return null;
+    if (conf.zen or w.root == null) return null;
     inline for (.{ gfx.Icon.sidebar, gfx.Icon.plus }) |t| {
         const r = toolRect(t);
         if (p.x >= r.x and p.x <= r.x + r.w and p.y >= r.y and p.y <= r.y + r.h and (t != .plus or sideShown(w))) return t;
@@ -9637,8 +11710,8 @@ fn dropRect(dr: Drop, gw: f64) Rect {
 }
 
 /// Where a card's tabs start in the view, past the traffic lights at the top.
-fn tabsX(x: f64, top: bool) f64 {
-    const lights_end: f64 = if (root != null) toggle_x + 22 else tabs_from;
+fn tabsX(w: *const Win, x: f64, top: bool) f64 {
+    const lights_end: f64 = if (w.root != null) toggle_x + 22 else tabs_from;
     return if (top) @max(x + 14, lights_end) else x + 14;
 }
 
@@ -9646,7 +11719,7 @@ fn tabsX(x: f64, top: bool) f64 {
 /// the title spot of the half the card will take, in the view.
 fn titleSpot(dr: Drop) Point {
     const r = dropRect(dr, 0);
-    const x = tabsX(r.x, r.y < gap + 1);
+    const x = tabsX(dr.card.win, r.x, r.y < gap + 1);
     return .{ .x = x, .y = r.y + head_h / 2 - 11 };
 }
 
@@ -9727,7 +11800,7 @@ fn moveTab(from: *Doc, j: usize, dr: Drop) void {
     const last = tabCount(from) == 1;
     if (last and dr.card == from) return;
     const to = landing(dr) orelse return;
-    if (replaceable(to) and !discardDraft(&to.file)) return;
+    if (replaceable(to) and !discardDraft(&to.file, .page)) return;
     if (!replaceable(to)) to.pages.ensureUnusedCapacity(gpa, 1) catch return;
     const pg = takeTab(from, j) orelse return;
     _ = putTab(to, pg, dr.k);
@@ -9955,6 +12028,19 @@ fn keyDown(self: Id, _: Sel, ev: Id) callconv(.c) void {
     if (sideKey(d.win, ev)) return;
     // ⌥Z for Soft Wrap: menus only see option keys after the text has typed them.
     if (flags & (objc.cmd_key | objc.opt_key | objc.ctrl_key) == objc.opt_key and code == 6) return flip(.wrap);
+    // ⌃⌥F, ⌃⌥[ and ⌃⌥] fold, should the menu let them through.
+    if (flags & (objc.cmd_key | objc.opt_key | objc.ctrl_key) == objc.opt_key | objc.ctrl_key and d.mode == .edit) {
+        const op: ?FoldOp = switch (code) {
+            3 => .toggle,
+            33 => .shut,
+            30 => .open,
+            else => null,
+        };
+        if (op) |o| {
+            foldCmd(d, o);
+            return refresh(d);
+        }
+    }
     // ⌃⌘Z reaches here while Late-Night greys the Zen item: it leaves Late-Night.
     if (flags & (objc.cmd_key | objc.opt_key | objc.ctrl_key) == objc.cmd_key | objc.ctrl_key and code == 6 and conf.late_night) return flip(.@"late-night");
     // ⌥↑ and ⌥↓ move lines, before the text system takes them as paragraph moves.
@@ -9962,11 +12048,21 @@ fn keyDown(self: Id, _: Sel, ev: Id) callconv(.c) void {
         lineEdit(d, if (code == 126) .up else .down);
         return refresh(d);
     }
-    // ⌥⌘C and ⌥⌘W flip find's match case and whole word.
-    if ((d.mode == .find or d.mode == .replace) and mods == objc.cmd_key | objc.opt_key and (code == 8 or code == 13)) return toggleFind(d, if (code == 8) 0 else 1);
-    // ⌘Return opens quick open's pick in a new tab.
-    if (d.mode == .open and mods == objc.cmd_key and (code == 36 or code == 76)) {
-        openPick(d, .tab);
+    // ⌥⌘C, ⌥⌘W, ⌥⌘R and ⌥⌘E flip find's match case, whole word, regular
+    // expression and in selection; Find in Folder takes the first two.
+    if (mods == objc.cmd_key | objc.opt_key) {
+        const pill_key: ?u2 = switch (code) {
+            8 => 0,
+            13 => 1,
+            15 => 2,
+            14 => 3,
+            else => null,
+        };
+        if (pill_key) |t| if (d.mode == .find or d.mode == .replace or (d.mode == .folder_find and t < 2)) return toggleFind(d, t);
+    }
+    // ⌘Return opens quick open's or Find in Folder's pick in a new tab.
+    if ((d.mode == .open or d.mode == .folder_find) and mods == objc.cmd_key and (code == 36 or code == 76)) {
+        if (d.mode == .open) openPick(d, .tab) else openFolderMatch(d, .tab);
         return refresh(d);
     }
     // Command keys that the menu didn't take: only arrows and delete mean something.
@@ -9993,21 +12089,21 @@ fn insertText(self: Id, _: Sel, s: Id) callconv(.c) void {
         promptType(d, bytes, true);
     } else {
         const e = &d.file.ed;
-        const len0 = e.text().len;
+        const len0 = e.len();
         const cur0 = e.cur;
         const lone = bytes.len == 1 and !e.hasSel();
         (if (conf.pairs) e.typePaired(gpa, bytes) else e.insert(gpa, bytes)) catch {};
         // A closer that typing added, or one it stepped over (with its
         // opener), flashes so the pair shows.
         if (conf.pairs and lone) {
-            const t = e.text();
-            if (t.len == len0 + 2 and e.cur < t.len) {
+            const n = e.len();
+            if (n == len0 + 2 and e.cur < n) {
                 flashStart(d);
                 flashAdd(d, e.cur, e.cur + 1);
-            } else if (t.len == len0 and e.cur == cur0 + 1) {
+            } else if (n == len0 and e.cur == cur0 + 1) {
                 flashStart(d);
                 flashAdd(d, cur0, e.cur);
-                if (editor.matchingBracketAt(t, cur0)) |m| flashAdd(d, m, m + 1);
+                if (editor.matchingBracketAtBuf(e.buf, cur0)) |m| flashAdd(d, m, m + 1);
             }
         }
         reveal(d);
@@ -10042,9 +12138,16 @@ fn doCommand(self: Id, _: Sel, sel: Sel) callconv(.c) void {
 fn edit(d: *Doc, name: []const u8, extend: bool) !bool {
     const e = &d.file.ed;
     const by: ?isize = if (is(name, "moveUp")) -1 else if (is(name, "moveDown")) 1 else if (is(name, "pageUp")) -@as(isize, @intCast(pageLines(d))) else if (is(name, "pageDown")) @as(isize, @intCast(pageLines(d))) else null;
-    if (by) |b| return vmove(d, b, extend);
+    if (by) |b| {
+        // Several carets move by whole lines together.
+        if (e.hasMulti()) {
+            e.moveVert(b, extend);
+            return true;
+        }
+        return vmove(d, b, extend);
+    }
     for (moves) |m| if (std.mem.eql(u8, m[0], name)) {
-        if (wrapping()) switch (m[1]) {
+        if (wrapping() and !e.hasMulti()) switch (m[1]) {
             .home, .end => if (rowEdge(d, m[1] == .end, extend) orelse return false) return true,
             else => {},
         };
@@ -10058,13 +12161,15 @@ fn edit(d: *Doc, name: []const u8, extend: bool) !bool {
     } else if (is(name, "deleteForward") or is(name, "deleteWordForward") or is(name, "deleteToEndOfLine") or is(name, "deleteToEndOfParagraph")) {
         try e.deleteForward(gpa, if (is(name, "deleteForward")) .char else if (is(name, "deleteWordForward")) .word else .line);
     } else if (is(name, "insertNewline") or is(name, "insertLineBreak") or is(name, "insertNewlineIgnoringFieldEditor")) {
-        try e.newline(gpa);
+        // Return on a Markdown list item or quote carries it on; ⇧Return just breaks the line.
+        if (!(d.file.lang.markdown and is(name, "insertNewline") and !shiftHeld() and try e.markdownNewline(gpa))) try e.newline(gpa);
     } else if (is(name, "insertTab")) {
         try e.tab(gpa);
     } else if (is(name, "insertBacktab")) {
         try e.outdent(gpa);
     } else if (is(name, "cancelOperation")) {
-        e.select(e.cur, e.cur);
+        // ⎋ drops the other carets first, then the selection.
+        if (e.hasMulti()) e.clearExtra() else e.select(e.cur, e.cur);
     } else if (is(name, "scrollPageUp") or is(name, "scrollPageDown")) {
         if (!layout(d)) return false;
         d.file.sy += if (is(name, "scrollPageUp")) -textH(d) + lh else textH(d) - lh;
@@ -10084,13 +12189,61 @@ fn edit(d: *Doc, name: []const u8, extend: bool) !bool {
     return true;
 }
 
+/// The screen row under `p`, or the nearest one.
+fn rowAt(d: *const Doc, p: Point) usize {
+    const yy = p.y - top_h + d.vy;
+    return if (yy < 0) 0 else @min(@as(usize, @intFromFloat(yy / lh)), totalRows(d) - 1);
+}
+
 fn posAt(d: *Doc, p: Point) ?usize {
     if (!layout(d)) return null;
-    const yy = p.y - top_h + d.vy;
-    const row: usize = if (yy < 0) 0 else @min(@as(usize, @intFromFloat(yy / lh)), totalRows(d) - 1);
     // A click in the line numbers lands at the start of its row.
     const x = if (d.gw >= cw and p.x < gap + padL(d)) 0 else @max((p.x - gap - padL(d) + d.vx) / cw, 0);
-    return byteAtRow(d, row, x);
+    return byteAtRow(d, rowAt(d, p), x);
+}
+
+/// The line and display column under `p` for an ⌥-drag; the column runs
+/// on past the end of a short line.
+fn columnAt(d: *Doc, p: Point) ?[2]usize {
+    if (!layout(d)) return null;
+    const row = rowAt(d, p);
+    const b = d.file.ed.buf;
+    const i = lineOfRow(d, row);
+    const s = segN(d, b.line(i), row - rowOfLine(d, i));
+    const x = @max((p.x - gap - padL(d) + d.vx) / cw, 0);
+    return .{ i, @intFromFloat(@round(f(s.col) + @max(x - f(s.ind), 0))) };
+}
+
+/// ⌥-click at `pos`: takes away the caret there when there are several,
+/// else adds one, and starts a column drag from the spot.
+fn altClick(d: *Doc, p: Point, pos: usize) void {
+    defer refresh(d);
+    const e = &d.file.ed;
+    d.drag = .column;
+    d.drag_left = false;
+    d.drag_from = columnAt(d, p) orelse return;
+    for (e.extra.items, 0..) |c, i| if (c.anchor == c.cur and c.cur == pos) {
+        _ = e.extra.orderedRemove(i);
+        return;
+    };
+    if (e.hasMulti() and e.anchor == e.cur and e.cur == pos) {
+        // The first caret goes too: the nearest other one takes its place.
+        var k: usize = 0;
+        var best: usize = std.math.maxInt(usize);
+        for (e.extra.items, 0..) |c, i| {
+            const by = @max(c.cur, pos) - @min(c.cur, pos);
+            if (by < best) {
+                best = by;
+                k = i;
+            }
+        }
+        const c = e.extra.orderedRemove(k);
+        e.anchor = c.anchor;
+        e.cur = c.cur;
+        e.want = c.want;
+        return;
+    }
+    e.addCaret(gpa, pos, pos) catch {};
 }
 
 fn local(self: Id, ev: Id) Point {
@@ -10208,36 +12361,49 @@ fn cardDown(d: *Doc, p: Point, ev: Id) void {
     }
     // The empty card's buttons.
     if (d.hint_n > 0 and isBlank(d) and d.mode == .edit) if (hintAt(d, p)) |i| return runHint(d, i);
-    if (listing(d) != null) {
+    if (hasList(d)) {
         const top = d.plist_top;
         if (p.y >= top and p.y < top + f(panelRows(d)) * prow) {
-            d.pick = @min(@as(usize, @intFromFloat(@max((p.y - top + d.plist.at(CACurrentMediaTime())) / prow, 0))), d.npicks -| 1);
+            d.pick = @min(@as(usize, @intFromFloat(@max((p.y - top + d.plist.at(CACurrentMediaTime())) / prow, 0))), listN(d) -| 1);
             // ⌘-click opens the file in a new tab and ⌥-click in a split, like ⌘Return and ⌥Return.
             const flags = msg(usize, ev, "modifierFlags", .{});
-            if (d.mode == .open and flags & objc.cmd_key != 0) {
-                openPick(d, .tab);
-            } else if (d.mode == .open and flags & objc.opt_key != 0) {
-                openPick(d, .split);
-            } else accept(d);
+            const how: OpenHow = if (flags & objc.cmd_key != 0) .tab else if (flags & objc.opt_key != 0) .split else .here;
+            switch (d.mode) {
+                .open => openPick(d, how),
+                .folder_find => openFolderMatch(d, how),
+                else => accept(d),
+            }
             return refresh(d);
         }
     }
     // A click on the prompt line places its caret or flips a find pill.
     if (d.mode != .edit and p.y >= by) return promptDown(d, p, ev);
     if (p.y >= by) {
-        // The status strip's "Ln, Col" opens Go to Line.
-        if (d.stat_x >= 0 and p.x >= d.stat_x - 4 and p.x < d.stat_x + d.stat_ln_w + 4) startPrompt(d, .line);
+        // The status strip's "Ln, Col" opens Go to Line; its language,
+        // indent and line endings open menus to pick another.
+        switch (statAt(d, p.x)) {
+            1 => startPrompt(d, .line),
+            0 => {},
+            else => |k| statusMenu(d, k),
+        }
         return;
     }
     if (barDown(d, p)) return;
     d.win.side_down = false;
     d.mode = .edit;
+    // A fold's chevron or a shut fold's pill opens or shuts it.
+    if (foldClick(d, p)) return refresh(d);
     const e = &d.file.ed;
     const pos = posAt(d, p) orelse return;
-    const shift = msg(usize, ev, "modifierFlags", .{}) & objc.shift_key != 0;
+    const mods = msg(usize, ev, "modifierFlags", .{}) & (objc.cmd_key | objc.opt_key | objc.ctrl_key | objc.shift_key);
+    const shift = mods & objc.shift_key != 0;
     // A click in the line numbers takes the whole line, and dragging there takes more lines.
     const in_gutter = d.gw >= cw and p.x < gap + padL(d) - 0.5 * cw;
-    d.drag = switch (msg(isize, ev, "clickCount", .{})) {
+    const clicks = msg(isize, ev, "clickCount", .{});
+    // ⌥-click adds a caret, or takes away the one it lands on; dragging on
+    // from there selects a column, with a caret on each line.
+    if (mods == objc.opt_key and clicks == 1 and !in_gutter) return altClick(d, p, pos);
+    d.drag = switch (clicks) {
         2 => .word,
         3 => .line,
         1 => if (in_gutter) .line else .char,
@@ -10446,11 +12612,24 @@ fn hoverAt(w: *Win, p: Point) void {
             d.hint_hot = hint;
             msg(void, w.view, "setNeedsDisplay:", .{true});
         }
-        // The quick open or palette row under the mouse.
+        // The status strip's part under the mouse, and the line whose fold
+        // chevron shows with the mouse on its number.
+        const live = d == over and w.tdrag == null and d.mode == .edit;
+        const sh: u8 = if (live and lp.y >= bottom(d)) statAt(d, lp.x) else 0;
+        if (sh != d.stat_hov) {
+            d.stat_hov = sh;
+            msg(void, w.view, "setNeedsDisplay:", .{true});
+        }
+        const fh = if (live and d.gw >= cw and lp.y >= top_h and lp.y < bottom(d) and lp.x < gap + padL(d)) foldHover(d, lp) else std.math.maxInt(usize);
+        if (fh != d.fold_hov) {
+            d.fold_hov = fh;
+            msg(void, w.view, "setNeedsDisplay:", .{true});
+        }
+        // The list row under the mouse.
         var row: ?usize = null;
-        if (d == over and w.tdrag == null and listing(d) != null and lp.y >= d.plist_top and lp.y < d.plist_top + f(panelRows(d)) * prow) {
+        if (d == over and w.tdrag == null and hasList(d) and lp.y >= d.plist_top and lp.y < d.plist_top + f(panelRows(d)) * prow) {
             const r: usize = @intFromFloat(@max((lp.y - d.plist_top + d.plist.at(CACurrentMediaTime())) / prow, 0));
-            if (r < d.npicks) row = r;
+            if (r < listN(d)) row = r;
         }
         if (row != d.pe.phover) {
             d.pe.phover = row;
@@ -10494,7 +12673,7 @@ fn sideHover(w: *Win, p: Point) void {
     if (sideShown(w) and p.x < side_w - edge_grab and p.y >= listTop() and w.tdrag == null) {
         const now = CACurrentMediaTime();
         var vs: [2]FoldView = undefined;
-        const vn = foldViews(tree.rows.items, now, &vs);
+        const vn = foldViews(w, now, &vs);
         pin = pinnedAt(w, p.y, now, vs[0..vn]);
         if (pin == null) row = listRow(w, p.y, now, vs[0..vn]);
     }
@@ -10502,9 +12681,9 @@ fn sideHover(w: *Win, p: Point) void {
         w.hov_pin = pin;
         redrawSide(w);
     }
-    if (row == w.hov.row and w.hov.gen == tree_gen) return;
+    if (row == w.hov.row and w.hov.gen == w.tree_gen) return;
     w.hov.row = row;
-    w.hov.gen = tree_gen;
+    w.hov.gen = w.tree_gen;
     redrawSide(w);
     msg(void, w.window, "invalidateCursorRectsForView:", .{w.view});
 }
@@ -10559,6 +12738,120 @@ fn pickLanguage(self: Id, _: Sel, item: Id) callconv(.c) void {
     d.file.lang_i = @intCast(i);
     d.file.lang = syntax.languages[i].lang;
     clearSyntax(d);
+    syncSharedPeers(&d.file);
+    refresh(d);
+}
+
+/// Where status strip part `k` (1 to 4: "Ln, Col", language, indent, line
+/// endings) runs, in points from the strip's start.
+fn statRange(d: *const Doc, k: u8) [2]f64 {
+    return switch (k) {
+        1 => d.stat_ln_r,
+        2 => d.stat_lang_r,
+        3 => d.stat_ind_r,
+        4 => d.stat_eol_r,
+        else => .{ 0, 0 },
+    };
+}
+
+/// The status strip's part at `x` in the pane, 1 to 4, or 0 for none.
+fn statAt(d: *const Doc, x: f64) u8 {
+    if (d.stat_x < 0) return 0;
+    var k: u8 = 1;
+    while (k <= 4) : (k += 1) {
+        const r = statRange(d, k);
+        if (r[1] > r[0] and x >= d.stat_x + r[0] - 4 and x < d.stat_x + r[1] + 4) return k;
+    }
+    return 0;
+}
+
+/// What the status strip's indent and line ending menus' items do, in their tags.
+const StatPick = enum(isize) { spaces, tabs, width2, width4, width8, to_spaces, to_tabs, lf, crlf };
+
+fn statItem(m: Id, title: []const u8, sel: [:0]const u8, tag: isize, on: bool) Id {
+    const it = menuItem(m, title, sel, "", 0);
+    msg(void, it, "setTag:", .{tag});
+    if (on) msg(void, it, "setState:", .{@as(isize, 1)});
+    return it;
+}
+
+/// A click on the status strip's language (`k` 2), indent (3) or line
+/// endings (4): a menu to pick another, its checked item over the strip.
+fn statusMenu(d: *Doc, k: u8) void {
+    const e = &d.file.ed;
+    const m = objc.new("NSMenu");
+    defer msg(void, m, "release", .{});
+    msg(void, m, "setAutoenablesItems:", .{false});
+    var at: Id = null;
+    switch (k) {
+        2 => for (syntax.languages, 0..) |l, i| {
+            const on = langIs(&d.file, i);
+            const it = statItem(m, l.name, "pickLanguage:", @intCast(i), on);
+            if (on) at = it;
+        },
+        3 => {
+            const tabs = e.indent.len > 0 and e.indent[0] == '\t';
+            const sp = statItem(m, "Indent Using Spaces", "statusPick:", @intFromEnum(StatPick.spaces), !tabs);
+            const tb = statItem(m, "Indent Using Tabs", "statusPick:", @intFromEnum(StatPick.tabs), tabs);
+            at = if (tabs) tb else sp;
+            separator(m);
+            const widths = [_]struct { u8, StatPick }{ .{ 2, .width2 }, .{ 4, .width4 }, .{ 8, .width8 } };
+            for (widths) |wp| {
+                var nb: [16]u8 = undefined;
+                const title = std.fmt.bufPrint(&nb, "Tab Width: {d}", .{wp[0]}) catch continue;
+                _ = statItem(m, title, "statusPick:", @intFromEnum(wp[1]), e.tabWidth() == wp[0]);
+            }
+            separator(m);
+            _ = statItem(m, "Convert Indentation to Spaces", "statusPick:", @intFromEnum(StatPick.to_spaces), false);
+            _ = statItem(m, "Convert Indentation to Tabs", "statusPick:", @intFromEnum(StatPick.to_tabs), false);
+        },
+        4 => {
+            const crlf = e.eol.len == 2;
+            const lf_it = statItem(m, "LF (Unix)", "statusPick:", @intFromEnum(StatPick.lf), !crlf);
+            const crlf_it = statItem(m, "CRLF (Windows)", "statusPick:", @intFromEnum(StatPick.crlf), crlf);
+            at = if (crlf) crlf_it else lf_it;
+        },
+        else => return,
+    }
+    const r = statRange(d, k);
+    const card = cardRect(d);
+    _ = msg(bool, m, "popUpMenuPositioningItem:atLocation:inView:", .{ at, Point{ .x = d.org.x + d.stat_x + r[0], .y = d.org.y + card.y + card.h - strip_h }, d.win.view });
+}
+
+/// An item of the status strip's indent or line ending menu, for the
+/// focused card: sets how Tab indents, or rewrites the file's indents or
+/// line endings, which flash, and says what it did.
+fn statusPick(self: Id, _: Sel, item: Id) callconv(.c) void {
+    const d = docOf(self) orelse return;
+    const e = &d.file.ed;
+    const tabs = e.indent.len > 0 and e.indent[0] == '\t';
+    const tag = msg(isize, item, "tag", .{});
+    if (tag < 0 or tag > @intFromEnum(StatPick.crlf)) return;
+    var said: ?[]const u8 = null;
+    var changed = false;
+    const pick_as: StatPick = @enumFromInt(tag);
+    switch (pick_as) {
+        .spaces => e.setIndent(false, e.tab_width),
+        .tabs => e.setIndent(true, e.tab_width),
+        .width2, .width4, .width8 => {
+            e.setIndent(tabs, if (pick_as == .width2) 2 else if (pick_as == .width4) 4 else 8);
+            // Rows wrap again at the new tab stops.
+            d.wraps_cols = 0;
+        },
+        .to_spaces, .to_tabs => {
+            const to_tabs = pick_as == .to_tabs;
+            changed = e.convertIndent(gpa, to_tabs, e.tab_width) catch false;
+            said = if (changed) (if (to_tabs) "converted to tabs" else "converted to spaces") else (if (to_tabs) "already indented with tabs" else "already indented with spaces");
+        },
+        .lf, .crlf => {
+            const crlf = pick_as == .crlf;
+            changed = e.convertEol(gpa, crlf) catch false;
+            said = if (changed) (if (crlf) "converted to CRLF" else "converted to LF") else (if (crlf) "already CRLF" else "already LF");
+        },
+    }
+    if (changed) flashBlock(d, false);
+    if (said) |s| toast(d.win, s);
+    syncSharedPeers(&d.file);
     refresh(d);
 }
 
@@ -10687,11 +12980,21 @@ fn dragText(w: *Win, at: Point) void {
     d.ys.snap(d.file.sy);
     d.xs.snap(d.file.sx);
     const pos = posAt(d, p) orelse return;
-    if (d.drag == .char) {
-        d.file.ed.moveTo(pos, true);
-    } else {
-        const u = unitAt(d, pos);
-        if (u[0] < d.drag_from[0]) d.file.ed.select(d.drag_from[1], u[0]) else d.file.ed.select(d.drag_from[0], @max(u[1], d.drag_from[1]));
+    switch (d.drag) {
+        .char => d.file.ed.moveTo(pos, true),
+        // Off the ⌥-clicked spot, a caret on each line from there to here.
+        .column => {
+            const lc = columnAt(d, p) orelse return;
+            // Back on that spot after leaving it, the carets fold back into one there.
+            if (d.drag_left or lc[0] != d.drag_from[0] or lc[1] != d.drag_from[1]) {
+                d.drag_left = true;
+                d.file.ed.setColumnSelection(gpa, d.drag_from[0], d.drag_from[1], lc[0], lc[1]) catch {};
+            }
+        },
+        .word, .line => {
+            const u = unitAt(d, pos);
+            if (u[0] < d.drag_from[0]) d.file.ed.select(d.drag_from[1], u[0]) else d.file.ed.select(d.drag_from[0], @max(u[1], d.drag_from[1]));
+        },
     }
     refresh(d);
     w.sel_at = at;
@@ -10728,9 +13031,9 @@ fn scrollWheel(self: Id, _: Sel, ev: Id) callconv(.c) void {
         dy *= lh;
     }
     const lp = inPane(d, at);
-    // Over quick open's or the palette's list, the wheel scrolls its rows.
-    if (listing(d) != null and d.npicks > list_rows and lp.y >= d.plist_top - ppad and lp.y < bottom(d)) {
-        const most = f(d.npicks - list_rows) * prow;
+    // Over the prompt's list, the wheel scrolls its rows.
+    if (hasList(d) and listN(d) > list_rows and lp.y >= d.plist_top - ppad and lp.y < bottom(d)) {
+        const most = f(listN(d) - list_rows) * prow;
         const to = std.math.clamp(d.plist.to - dy, 0, most);
         if (precise) d.plist.snap(to) else d.plist.aim(to, CACurrentMediaTime());
         hoverAt(w, at);
@@ -10780,13 +13083,13 @@ fn resetCursorRects(self: Id, _: Sel) callconv(.c) void {
     // row under the mouse get their full paths, and so do the tab under the
     // mouse; its × and the tabs' + get their commands.
     msg(void, self, "removeAllToolTips", .{});
-    if (root != null) {
+    if (w.root != null) {
         _ = msg(isize, self, "addToolTipRect:owner:userData:", .{ toolRect(.sidebar), self, @as(?*anyopaque, null) });
         _ = msg(isize, self, "addToolTipRect:owner:userData:", .{ toolRect(.plus), self, @as(?*anyopaque, null) });
     }
     if (sideShown(w)) {
         _ = msg(isize, self, "addToolTipRect:owner:userData:", .{ Rect{ .x = 8, .y = top_h, .w = side_w - 16, .h = side_h }, self, @as(?*anyopaque, null) });
-        if (w.hov.row) |i| if (w.hov.gen == tree_gen) {
+        if (w.hov.row) |i| if (w.hov.gen == w.tree_gen) {
             const y = ax.rowRect(w, i).y;
             if (y >= listTop()) _ = msg(isize, self, "addToolTipRect:owner:userData:", .{ Rect{ .y = y, .w = side_w - edge_grab, .h = side_h }, self, @as(?*anyopaque, null) });
         };
@@ -10804,7 +13107,7 @@ fn resetCursorRects(self: Id, _: Sel) callconv(.c) void {
     };
     // Find's pills say what they do and their keys.
     for (docs.items) |d| {
-        if (d.win != w or (d.mode != .find and d.mode != .replace)) continue;
+        if (d.win != w or (d.mode != .find and d.mode != .replace and d.mode != .folder_find)) continue;
         for (d.tog_x) |t| {
             if (t[1] > 0) _ = msg(isize, self, "addToolTipRect:owner:userData:", .{ Rect{ .x = d.org.x + t[0], .y = d.org.y + d.size.y - gap - barH(), .w = t[1], .h = barH() }, self, @as(?*anyopaque, null) });
         }
@@ -10823,9 +13126,9 @@ fn toolTip(self: Id, _: Sel, _: Id, _: isize, p: Point, _: ?*anyopaque) callconv
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     if (!overSide(w, p)) if (paneAt(w, p)) |d| {
         const lp = inPane(d, p);
-        if ((d.mode == .find or d.mode == .replace) and lp.y >= bottom(d)) {
+        if ((d.mode == .find or d.mode == .replace or d.mode == .folder_find) and lp.y >= bottom(d)) {
             for (d.tog_x, 0..) |t, k| {
-                if (t[1] > 0 and lp.x >= t[0] and lp.x < t[0] + t[1]) return objc.str(if (k == 0) "Match Case ⌥⌘C" else "Whole Word ⌥⌘W");
+                if (t[1] > 0 and lp.x >= t[0] and lp.x < t[0] + t[1]) return objc.str(pill_tips[k]);
             }
         }
         if (lp.y >= top_h) return null;
@@ -10836,11 +13139,11 @@ fn toolTip(self: Id, _: Sel, _: Id, _: isize, p: Point, _: ?*anyopaque) callconv
         return objc.str(if (pg.path) |path| tilde(&buf, path) else pg.name());
     };
     if (!sideShown(w) or p.x >= side_w) return null;
-    const r = root orelse return null;
+    const r = w.root orelse return null;
     if (p.y < listTop()) return if (p.y >= top_h) objc.str(tilde(&buf, r)) else null;
     const i = sideRow(w, p.y) orelse return null;
     var full: [std.fs.max_path_bytes]u8 = undefined;
-    return objc.str(tilde(&buf, std.fmt.bufPrint(&full, "{s}/{s}", .{ r, tree.rows.items[i].rel }) catch return null));
+    return objc.str(tilde(&buf, std.fmt.bufPrint(&full, "{s}/{s}", .{ r, w.tree.rows.items[i].rel }) catch return null));
 }
 
 /// Window key and full-screen changes invalidate the titlebar layout.
@@ -10921,7 +13224,7 @@ var side_items: [3]Id = @splat(null);
 var row_items: [5]Id = @splat(null);
 var hidden_item: Id = null;
 var tab_menu: Id = null;
-var tab_items: [9]Id = @splat(null);
+var tab_items: [10]Id = @splat(null);
 /// The menu of a card's header away from its tabs.
 var card_menu: Id = null;
 /// The file of the sidebar row or tab the menu was opened on and its window.
@@ -10969,7 +13272,7 @@ fn parentsMenu(w: *Win) void {
     msg(void, m, "setAutoenablesItems:", .{false});
     const ws = msg(Id, objc.class("NSWorkspace"), "sharedWorkspace", .{});
     const fm = msg(Id, objc.class("NSFileManager"), "defaultManager", .{});
-    var path: []const u8 = root.?;
+    var path: []const u8 = w.root.?;
     var n: isize = 0;
     while (true) : (n += 1) {
         const at = objc.str(path);
@@ -10989,7 +13292,7 @@ fn parentsMenu(w: *Win) void {
     var shown: usize = 0;
     for (0..msg(usize, list, "count", .{})) |i| {
         const p = msg(Id, list, "objectAtIndex:", .{i});
-        if (msg(bool, p, "isEqualToString:", .{objc.str(root.?)})) continue;
+        if (msg(bool, p, "isEqualToString:", .{objc.str(w.root.?)})) continue;
         const it = menuItem(sub, objc.utf8(msg(Id, fm, "displayNameAtPath:", .{p})), "openRecentFolder:", "", 0);
         msg(void, it, "setRepresentedObject:", .{p});
         msg(void, it, "setToolTip:", .{p});
@@ -11013,8 +13316,8 @@ pub fn setFileIcon(ws: Id, item: Id, path: Id) void {
 }
 
 /// The folder name menu's Reveal in Finder.
-fn revealRoot(_: Id, _: Sel, _: Id) callconv(.c) void {
-    if (root) |r| revealPath(r);
+fn revealRoot(self: Id, _: Sel, _: Id) callconv(.c) void {
+    if ((winOf(self) orelse return).root) |r| revealPath(r);
 }
 
 /// A folder from the folder name menu's Recent Folders.
@@ -11028,8 +13331,8 @@ fn openRecentFolder(_: Id, _: Sel, item: Id) callconv(.c) void {
 
 /// A folder picked in the folder name's menu, by how many levels above the
 /// open folder it is (its tag).
-fn sideParent(_: Id, _: Sel, item: Id) callconv(.c) void {
-    var path: []const u8 = root orelse return;
+fn sideParent(self: Id, _: Sel, item: Id) callconv(.c) void {
+    var path: []const u8 = (winOf(self) orelse return).root orelse return;
     for (0..@as(usize, @intCast(msg(isize, item, "tag", .{})))) |_| path = std.fs.path.dirname(path) orelse break;
     revealPath(path);
 }
@@ -11121,9 +13424,9 @@ fn menuForEvent(self: Id, _: Sel, ev: Id) callconv(.c) Id {
     // Over no row, the menu is about the open folder itself.
     const at = sideRow(w, p.y);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = if (at) |i| std.fmt.bufPrint(&buf, "{s}/{s}", .{ root.?, tree.rows.items[i].rel }) catch return null else root.?;
+    const path = if (at) |i| std.fmt.bufPrint(&buf, "{s}/{s}", .{ w.root.?, w.tree.rows.items[i].rel }) catch return null else w.root.?;
     if (!setMenuPath(path)) return null;
-    menu_dir = if (at) |i| tree.rows.items[i].dir else true;
+    menu_dir = if (at) |i| w.tree.rows.items[i].dir else true;
     if (side_menu == null) {
         const m = objc.new("NSMenu");
         msg(void, m, "setAutoenablesItems:", .{false});
@@ -11150,12 +13453,12 @@ fn menuForEvent(self: Id, _: Sel, ev: Id) callconv(.c) Id {
     }
     for (side_items) |it| msg(void, it, "setEnabled:", .{at != null and !menu_dir});
     for (row_items[0..4]) |it| msg(void, it, "setEnabled:", .{at != null});
-    msg(void, row_items[4], "setEnabled:", .{tree.open.items.len > 0});
+    msg(void, row_items[4], "setEnabled:", .{w.tree.open.items.len > 0});
     msg(void, hidden_item, "setState:", .{@as(isize, @intFromBool(conf.show_hidden))});
-    const same = w.menu_card == null and at != null and w.menu_row == at and w.menu_gen == tree_gen;
+    const same = w.menu_card == null and at != null and w.menu_row == at and w.menu_gen == w.tree_gen;
     w.menu_card = null;
     w.menu_row = at;
-    w.menu_gen = tree_gen;
+    w.menu_gen = w.tree_gen;
     return markMenu(self, w, side_menu, same);
 }
 
@@ -11179,12 +13482,14 @@ fn tabMenu(self: Id, w: *Win, d: *Doc, lp: Point) Id {
         separator(m);
         tab_items[5] = menuItem(m, "Split Right", "tabSplitRight:", "d", objc.cmd_key);
         tab_items[6] = menuItem(m, "Split Down", "tabSplitDown:", "d", objc.cmd_key | objc.shift_key);
+        tab_items[7] = menuItem(m, "Open in Split View", "tabMirror:", "", 0);
         separator(m);
-        tab_items[7] = menuItem(m, "Reveal in Finder", "revealInFinder:", "", 0);
-        tab_items[8] = menuItem(m, "Copy Path", "copyPath:", "", 0);
+        tab_items[8] = menuItem(m, "Reveal in Finder", "revealInFinder:", "", 0);
+        tab_items[9] = menuItem(m, "Copy Path", "copyPath:", "", 0);
         tab_menu = m;
     }
-    const on = [9]bool{ n > 1, hit.j > 0, hit.j + 1 < n, true, n > 1 or d.win.cards.pane == null, n > 1 and roomFor(d, false), n > 1 and roomFor(d, true), has_path, has_path };
+    const shows = path != null or tabPage(d, hit.j).ed.len() > 0;
+    const on = [10]bool{ n > 1, hit.j > 0, hit.j + 1 < n, true, n > 1 or d.win.cards.pane == null, n > 1 and roomFor(d, false), n > 1 and roomFor(d, true), shows and (roomFor(d, false) or roomFor(d, true)), has_path, has_path };
     for (tab_items, on) |it, x| msg(void, it, "setEnabled:", .{x});
     const same = w.menu_card == d and w.menu_tab == hit.id;
     w.menu_row = null;
@@ -11249,9 +13554,8 @@ fn closeAround(d: *Doc, at: usize, right: bool, left: bool) void {
 /// A tab's Duplicate Tab: an untitled copy of its text right after it.
 fn duplicateTab(d: *Doc, j: usize) void {
     const src = tabPage(d, j);
-    var ed = Editor.init(gpa, src.ed.text()) catch return;
-    styleEditor(&ed);
-    var pg: Page = .{ .ed = ed, .id = newId(), .lang = src.lang, .lang_i = src.lang_i };
+    var pg: Page = .{ .ed = Editor.init(gpa, src.ed.text()) catch return, .id = newId(), .lang = src.lang, .lang_i = src.lang_i };
+    styleEditor(&pg);
     _ = pg.rename();
     if (!putTab(d, pg, j + 1)) pg.deinit();
 }
@@ -11282,7 +13586,7 @@ fn copyPath(_: Id, _: Sel, _: Id) callconv(.c) void {
 
 /// The path from the open folder, or the whole path outside it.
 fn copyRelativePath(_: Id, _: Sel, _: Id) callconv(.c) void {
-    putClipboard(relOf(menuFile()) orelse menuFile());
+    putClipboard(if (menu_win) |w| relOf(w, menuFile()) orelse menuFile() else menuFile());
 }
 
 /// The folder the side menu's New File… and New Folder… make things in:
@@ -11292,13 +13596,16 @@ fn menuFolder() []const u8 {
     return if (menu_dir) p else std.fs.path.dirname(p) orelse p;
 }
 
-/// After a file or folder appears, moves or goes: the sidebar lists the
-/// folder again, with `shown` (a path inside the open folder) in view.
+/// After a file or folder appears, moves or goes: each sidebar lists its
+/// folder again, with `shown` (a path inside it) in view.
 fn sideChanged(shown: ?[]const u8) void {
-    if (shown) |s| if (relOf(s)) |rel| revealFile(rel);
-    tree_stale = true;
-    rebuildTree();
-    for (wins.items) |w| w.side_find = true;
+    for (wins.items) |w| {
+        if (w.root == null) continue;
+        if (shown) |s| if (relOf(w, s)) |rel| revealFile(w, rel);
+        w.tree_stale = true;
+        rebuildTree(w);
+        w.side_find = true;
+    }
     refreshAll();
 }
 
@@ -11414,17 +13721,16 @@ fn sideTrash(_: Id, _: Sel, _: Id) callconv(.c) void {
 
 /// The side menu's Collapse All: every open folder shuts, and the list
 /// crossfades to its top.
-fn collapseAll(_: Id, _: Sel, _: Id) callconv(.c) void {
-    folds = .{ .{}, .{} };
-    tree.closeAll(gpa);
-    for (wins.items) |w| {
-        w.side_y = 0;
-        w.side_t.snap(0);
-        if (sideShown(w)) msg(void, msg(Id, w.view, "layer", .{}), "addAnimation:forKey:", .{ themeFade(), objc.str("root") });
-    }
-    tree_stale = true;
-    rebuildTree();
-    refreshAll();
+fn collapseAll(self: Id, _: Sel, _: Id) callconv(.c) void {
+    const w = winOf(self) orelse return;
+    w.folds = .{ .{}, .{} };
+    w.tree.closeAll(gpa);
+    w.side_y = 0;
+    w.side_t.snap(0);
+    if (sideShown(w)) msg(void, msg(Id, w.view, "layer", .{}), "addAnimation:forKey:", .{ themeFade(), objc.str("root") });
+    w.tree_stale = true;
+    rebuildTree(w);
+    refreshWin(w);
 }
 
 fn windowShouldClose(self: Id, _: Sel, _: Id) callconv(.c) bool {
@@ -11432,7 +13738,7 @@ fn windowShouldClose(self: Id, _: Sel, _: Id) callconv(.c) bool {
     const w = winOf(self) orelse return true;
     if (!settle(w, false)) return false;
     for (docs.items) |d| if (d.win == w and !d.closing) {
-        for (0..tabCount(d)) |j| if (!discardDraft(tabPage(d, j))) return false;
+        for (0..tabCount(d)) |j| if (!discardDraft(tabPage(d, j), .{ .win = w })) return false;
     };
     return true;
 }
@@ -11453,10 +13759,11 @@ fn windowWillClose(self: Id, _: Sel, _: Id) callconv(.c) void {
         if (docs.items[i].win == w) closePane(docs.items[i]);
     }
     freeNodes(w.cards);
-    for (&w.bold) |*b| freeSideLine(&b.line);
-    if (w.toast_line) |l| objc.CFRelease(l);
     if (std.mem.indexOfScalar(*Win, wins.items, w)) |j| _ = wins.orderedRemove(j);
+    w.deinit();
     gpa.destroy(w);
+    // Its folders stop being watched.
+    noteWatches();
 }
 
 // ---- menu actions ----
@@ -11496,15 +13803,33 @@ fn pasteboard() Id {
 
 extern const NSPasteboardTypeString: Id;
 
+/// The pasteboard's change count when Zag last put a whole line on it, so
+/// pasting that line puts it above the caret's line.
+var line_clip: ?isize = null;
+
+/// Puts what Copy or Cut took on the pasteboard, noting a whole line.
+fn putEditClip(clip: editor.Clip) void {
+    putClipboard(clip.text);
+    line_clip = if (clip.whole_line) msg(isize, pasteboard(), "changeCount", .{}) else null;
+}
+
 fn copy(d: *Doc) void {
     if (d.mode != .edit) {
         const r = fieldSel(d);
         if (r[0] != r[1]) putClipboard(field(d).items[r[0]..r[1]]);
         return;
     }
-    const s = d.file.ed.sel();
-    if (s[0] == s[1]) return;
-    putClipboard(d.file.ed.text()[s[0]..s[1]]);
+    const e = &d.file.ed;
+    if (e.len() == 0) return;
+    // With nothing selected, the caret's whole line goes, and flashes.
+    const clip = e.copyText(gpa) catch return;
+    defer gpa.free(clip.text);
+    if (clip.text.len == 0) return;
+    putEditClip(clip);
+    if (!clip.whole_line) return;
+    const row = e.buf.lineOf(e.cur);
+    flashStart(d);
+    flashAdd(d, e.buf.lineStart(row), e.buf.lineStop(row));
 }
 
 fn putClipboard(text: []const u8) void {
@@ -11514,17 +13839,21 @@ fn putClipboard(text: []const u8) void {
 }
 
 fn cut(d: *Doc) void {
-    copy(d);
     if (d.mode != .edit) {
+        copy(d);
         const r = fieldSel(d);
         if (r[0] != r[1]) fieldPut(d, "", false);
         return;
     }
-    if (!d.file.ed.hasSel()) return;
-    d.file.ed.deleteSelection(gpa) catch {};
+    const e = &d.file.ed;
+    if (e.len() == 0) return;
+    // With nothing selected, the caret's whole line goes.
+    const clip = e.cutSelectionOrLine(gpa) catch return;
+    defer gpa.free(clip.text);
+    putEditClip(clip);
     // A bar flashes where the cut text was.
     flashStart(d);
-    flashAdd(d, d.file.ed.cur, d.file.ed.cur);
+    flashAdd(d, e.cur, e.cur);
     reveal(d);
 }
 
@@ -11537,7 +13866,7 @@ fn promptPaste(d: *Doc, s: []const u8) void {
     if (t.len == 0) return;
     const nl = std.mem.indexOfAny(u8, t, "\r\n") orelse return promptType(d, t, false);
     switch (d.mode) {
-        .open, .command => fieldPut(d, std.mem.trimEnd(u8, t[0..nl], " \t"), false),
+        .open, .command, .folder_find, .symbol => fieldPut(d, std.mem.trimEnd(u8, t[0..nl], " \t"), false),
         .line => promptType(d, t[0..nl], false),
         else => {
             var out: std.ArrayList(u8) = .empty;
@@ -11555,16 +13884,68 @@ fn promptPaste(d: *Doc, s: []const u8) void {
 }
 
 fn paste(d: *Doc) void {
-    const s = objc.utf8(msg(Id, pasteboard(), "stringForType:", .{NSPasteboardTypeString}));
+    const pb = pasteboard();
+    const s = objc.utf8(msg(Id, pb, "stringForType:", .{NSPasteboardTypeString}));
     // An image or file on the clipboard has no text: the selection stays.
     if (s.len == 0) return;
     if (d.mode != .edit) return promptPaste(d, s);
-    const at = d.file.ed.sel()[0];
-    d.file.ed.paste(gpa, s) catch {};
+    const e = &d.file.ed;
+    const one = !e.hasMulti();
+    // A whole line Zag copied goes in above the caret's line.
+    if (one and !e.hasSel() and if (line_clip) |n| n == msg(isize, pb, "changeCount", .{}) else false) {
+        const len0 = e.len();
+        const top = e.buf.lineStart(e.buf.lineOf(e.cur));
+        e.pasteWholeLineAbove(gpa, s) catch {};
+        flashStart(d);
+        flashAdd(d, top, top + e.len() - len0);
+        return reveal(d);
+    }
+    if (!one) {
+        // Each caret flashes what went in at it, which starts where its
+        // selection did, moved by what went in and came out above it.
+        const old = caretSpans(e);
+        defer if (old) |o| gpa.free(o);
+        e.paste(gpa, s) catch {};
+        flashStart(d);
+        if (old) |o| {
+            if (caretSpans(e)) |now| {
+                defer gpa.free(now);
+                if (now.len == o.len) {
+                    var shift: isize = 0;
+                    for (o, now) |was, put_in| {
+                        const start: usize = @intCast(@max(@as(isize, @intCast(was[0])) + shift, 0));
+                        if (put_in[1] < start) break;
+                        flashAdd(d, start, put_in[1]);
+                        shift += @as(isize, @intCast(put_in[1] - start)) - @as(isize, @intCast(was[1] - was[0]));
+                    }
+                }
+            }
+        }
+        return reveal(d);
+    }
+    const at = e.sel()[0];
+    // A URL pasted over a selection in Markdown links it.
+    const linked = d.file.lang.markdown and e.hasSel() and (e.pasteMarkdownLink(gpa, s) catch false);
+    if (!linked) e.paste(gpa, s) catch {};
     // Every paste flashes what it put in, a short one too.
     flashStart(d);
-    flashAdd(d, at, d.file.ed.cur);
+    flashAdd(d, at, e.cur);
     reveal(d);
+}
+
+/// Each caret's selection, in document order, owned by gpa; null without memory.
+fn caretSpans(e: *const Editor) ?[][2]usize {
+    const out = gpa.alloc([2]usize, e.caretCount()) catch return null;
+    for (out, 0..) |*s, i| {
+        const c = e.caretAt(i);
+        s.* = .{ @min(c.anchor, c.cur), @max(c.anchor, c.cur) };
+    }
+    std.mem.sort([2]usize, out, {}, spanBefore);
+    return out;
+}
+
+fn spanBefore(_: void, a: [2]usize, b: [2]usize) bool {
+    return a[0] < b[0];
 }
 
 fn selectAll(d: *Doc) void {
@@ -11627,7 +14008,7 @@ fn formatJson(d: *Doc) void {
             e.select(bad.at, bad.at);
             center(d);
             d.card_shake_t0 = CACurrentMediaTime();
-            const b = &e.buf;
+            const b = e.buf;
             const row = b.lineOf(bad.at);
             const col = codepoints(t[b.lineStart(row)..bad.at]) + 1;
             var buf: [96]u8 = undefined;
@@ -11655,6 +14036,148 @@ fn lineEdit(d: *Doc, op: LineEdit) void {
         .join => e.joinLines(gpa),
         .delete => e.deleteLine(gpa),
     }) catch {};
+    reveal(d);
+}
+
+/// Edit > Jump to Matching Bracket: the caret goes to the partner of the
+/// bracket beside it, which flashes; with none there a note says so.
+fn jumpBracket(d: *Doc) void {
+    if (d.mode != .edit) return;
+    const e = &d.file.ed;
+    if (!e.jumpMatchingBracket()) return toast(d.win, "no bracket beside the caret");
+    flashStart(d);
+    flashAdd(d, e.cur, e.cur + 1);
+    reveal(d);
+}
+
+/// Edit > Expand Selection and Shrink Selection.
+fn growSelection(d: *Doc, grow: bool) void {
+    if (d.mode != .edit) return;
+    const e = &d.file.ed;
+    _ = if (grow) e.expandSelection(gpa) catch false else e.shrinkSelection();
+    reveal(d);
+}
+
+/// Flashes each caret's selection, or the word at a caret with none.
+fn flashCarets(d: *Doc) void {
+    const e = &d.file.ed;
+    flashStart(d);
+    for (0..e.caretCount()) |i| {
+        const c = e.caretAt(i);
+        const r: [2]usize = if (c.anchor != c.cur) .{ @min(c.anchor, c.cur), @max(c.anchor, c.cur) } else e.wordAt(c.cur) orelse continue;
+        flashAdd(d, r[0], r[1]);
+    }
+}
+
+/// Edit > Add Next Occurrence: with nothing selected, selects the word at
+/// each caret; then each time adds a caret on the next match, which
+/// flashes and scrolls into view.
+fn addOccurrence(d: *Doc) void {
+    if (d.mode != .edit) return;
+    const e = &d.file.ed;
+    const had = e.hasSel();
+    // The query's length: the new caret's selection is as long, while the
+    // primary one may have merged with another and grown.
+    const q_len = e.sel()[1] - e.sel()[0];
+    if (!(e.addNextOccurrence(gpa) catch false)) return toast(d.win, if (had) "every match has a caret" else "no word at the caret");
+    if (!had) return;
+    const end = e.next_from orelse return;
+    flashStart(d);
+    flashAdd(d, end -| q_len, end);
+    if (layout(d)) revealRow(d, rowColOf(d, end));
+}
+
+/// Edit > Select All Occurrences: a caret on every match of the selection,
+/// or of the word at the caret, and each one flashes.
+fn allOccurrences(d: *Doc) void {
+    if (d.mode != .edit) return;
+    const e = &d.file.ed;
+    const n = e.selectAllOccurrences(gpa) catch return;
+    if (!e.hasSel()) return toast(d.win, "no word at the caret");
+    flashCarets(d);
+    if (n == editor.max_carets) {
+        var buf: [48]u8 = undefined;
+        toast(d.win, std.fmt.bufPrint(&buf, "stopped at {d} carets", .{n}) catch "");
+    }
+}
+
+/// Edit > Add Caret Above and Below: a caret on the line past the highest
+/// or lowest one, which scrolls into view.
+fn addCaretRow(d: *Doc, down: bool) void {
+    if (d.mode != .edit) return;
+    const e = &d.file.ed;
+    if (!(e.addCaretLine(gpa, down) catch false)) return;
+    var at = e.cur;
+    for (e.extra.items) |c| at = if (down) @max(at, c.cur) else @min(at, c.cur);
+    if (layout(d)) revealRow(d, rowColOf(d, at));
+}
+
+/// Whether Edit > Markdown's commands can run: in a Markdown file, else a
+/// note says they can't.
+fn markdownHere(d: *Doc) bool {
+    if (d.mode != .edit) return false;
+    if (!d.file.lang.markdown) toast(d.win, "only in Markdown files");
+    return d.file.lang.markdown;
+}
+
+/// Edit > Markdown > Bold, Italic and Inline Code: puts `mark` around each
+/// selection, or the word at each caret, or takes it off.
+fn markdownWrap(d: *Doc, mark: []const u8) void {
+    if (!markdownHere(d)) return;
+    _ = d.file.ed.wrapSelection(gpa, mark, mark) catch return;
+    reveal(d);
+}
+
+/// Edit > Markdown > Toggle Task: checks or unchecks the task box on each
+/// caret's line, or gives each list item one, and the lines flash.
+fn markdownTask(d: *Doc) void {
+    if (!markdownHere(d)) return;
+    const e = &d.file.ed;
+    if (!(e.toggleMarkdownTask(gpa) catch false)) return toast(d.win, "no list item here");
+    const b = e.buf;
+    flashStart(d);
+    for (0..e.caretCount()) |i| {
+        const row = b.lineOf(e.caretAt(i).cur);
+        flashAdd(d, b.lineStart(row), b.lineEnd(row));
+    }
+    reveal(d);
+}
+
+/// Flashes the lines a transform rewrote: the selection it kept, or every line.
+fn flashBlock(d: *Doc, had_sel: bool) void {
+    const e = &d.file.ed;
+    const r: [2]usize = if (had_sel) e.sel() else .{ 0, e.len() };
+    flashStart(d);
+    flashAdd(d, r[0], r[1]);
+    reveal(d);
+}
+
+/// Edit > Transform's sorts: the selected lines, or every line.
+fn sortBlock(d: *Doc, mode: editor.SortMode) void {
+    if (d.mode != .edit) return;
+    const e = &d.file.ed;
+    const had = e.hasSel();
+    if (!(e.sortLines(gpa, mode) catch return)) return toast(d.win, "already in order");
+    flashBlock(d, had);
+}
+
+/// Edit > Transform > Remove Duplicate Lines, saying how many went.
+fn dedupeBlock(d: *Doc) void {
+    if (d.mode != .edit) return;
+    const e = &d.file.ed;
+    const had = e.hasSel();
+    const n = e.dedupeLines(gpa) catch return;
+    if (n == 0) return toast(d.win, "no duplicates");
+    var buf: [48]u8 = undefined;
+    toast(d.win, std.fmt.bufPrint(&buf, "removed {d} duplicate{s}", .{ n, if (n == 1) "" else "s" }) catch "");
+    flashBlock(d, had);
+}
+
+/// Edit > Transform's cases: each selection, or the word at each caret.
+fn caseTo(d: *Doc, mode: editor.CaseMode) void {
+    if (d.mode != .edit) return;
+    if (!(d.file.ed.transformCase(gpa, mode) catch return)) return;
+    flashCarets(d);
     reveal(d);
 }
 
@@ -11732,18 +14255,18 @@ fn mergeWindows(d: *Doc) void {
         }
         for (docs.items) |x| if (x.win == w and !x.closing) {
             while (!(tabCount(x) == 1 and isBlank(x))) {
-                if (replaceable(d) and !discardDraft(&d.file)) return;
+                if (replaceable(d) and !discardDraft(&d.file, .page)) return;
                 const p = tabPage(x, 0);
-                if (p.path == null and p.ed.text().len == 0 and !discardDraft(p)) return;
+                if (p.path == null and p.ed.len() == 0 and !discardDraft(p, .page)) return;
                 if (!replaceable(d)) d.pages.ensureUnusedCapacity(gpa, 1) catch return;
                 var pg = takeTab(x, 0) orelse return;
-                if (pg.path == null and pg.ed.text().len == 0) {
+                if (pg.path == null and pg.ed.len() == 0) {
                     pg.deinit();
                     continue;
                 }
                 _ = putTab(d, pg, tabCount(d));
             }
-            if (!discardDraft(&x.file)) return;
+            if (!discardDraft(&x.file, .page)) return;
         };
         // Only blank cards are left, so closing asks nothing.
         msg(void, w.window, "close", .{});
@@ -11859,7 +14382,7 @@ const menu_bar = .{
         .{ .title = "Quick Open…", .sel = "quickOpen:", .key = "p", .mods = objc.cmd_key, .to = .view, .run = startPrompt, .args = .{Mode.open} },
         .{ .sep = true },
         .{ .title = "Close Tab", .sel = "closeTab:", .key = "w", .mods = objc.cmd_key, .to = .view, .run = closeActive },
-        .{ .title = "Reopen Closed Tab", .sel = "reopenTab:", .to = .view, .run = reopenTab },
+        .{ .title = "Reopen Closed Tab", .sel = "reopenTab:", .key = "t", .mods = objc.cmd_key | objc.shift_key, .to = .view, .run = reopenTab },
         .{ .title = "Close Window", .sel = "performClose:", .key = "w", .mods = objc.cmd_key | objc.shift_key },
         .{ .title = "Save", .sel = "saveDocument:", .key = "s", .mods = objc.cmd_key, .to = .view, .run = save, .args = .{false} },
         .{ .title = "Save As…", .sel = "saveDocumentAs:", .key = "s", .mods = objc.cmd_key | objc.shift_key, .to = .view, .run = save, .args = .{true} },
@@ -11877,23 +14400,54 @@ const menu_bar = .{
         .{ .sep = true },
         .{ .title = "Find…", .sel = "findText:", .key = "f", .mods = objc.cmd_key, .to = .view, .run = startPrompt, .args = .{Mode.find} },
         .{ .title = "Find and Replace…", .sel = "findAndReplace:", .key = "f", .mods = objc.cmd_key | objc.opt_key, .to = .view, .run = startPrompt, .args = .{Mode.replace} },
+        .{ .title = "Find in Folder…", .sel = "findInFolder:", .key = "f", .mods = objc.cmd_key | objc.shift_key, .to = .view, .run = startPrompt, .args = .{Mode.folder_find} },
         .{ .title = "Find Next", .sel = "findNext:", .key = "g", .mods = objc.cmd_key, .to = .view, .run = findAgain, .args = .{false} },
         .{ .title = "Find Previous", .sel = "findPrevious:", .key = "g", .mods = objc.cmd_key | objc.shift_key, .to = .view, .run = findAgain, .args = .{true} },
         .{ .title = "Go to Line…", .sel = "gotoLine:", .key = "l", .mods = objc.cmd_key, .to = .view, .run = startPrompt, .args = .{Mode.line} },
+        .{ .title = "Go to Symbol…", .sel = "gotoSymbol:", .key = "o", .mods = objc.cmd_key | objc.shift_key, .to = .view, .run = startPrompt, .args = .{Mode.symbol} },
         .{ .title = "Toggle Comment", .sel = "toggleComment:", .key = "/", .mods = objc.cmd_key, .to = .view, .run = comment },
         .{ .title = "Format JSON", .sel = "formatJson:", .key = "j", .mods = objc.cmd_key | objc.opt_key, .to = .view, .run = formatJson },
+        .{ .title = "Compare with Clipboard", .sel = "compareClipboard:", .to = .view, .run = compareClipboard },
         .{ .sep = true },
         .{ .title = "Duplicate Line", .sel = "duplicateLine:", .key = "d", .mods = objc.ctrl_key | objc.shift_key, .to = .view, .run = lineEdit, .args = .{LineEdit.duplicate} },
         .{ .title = "Move Line Up", .sel = "moveLineUp:", .key = "\u{F700}", .mods = objc.opt_key, .to = .view, .run = lineEdit, .args = .{LineEdit.up} },
         .{ .title = "Move Line Down", .sel = "moveLineDown:", .key = "\u{F701}", .mods = objc.opt_key, .to = .view, .run = lineEdit, .args = .{LineEdit.down} },
         .{ .title = "Join Lines", .sel = "joinLines:", .key = "j", .mods = objc.ctrl_key, .to = .view, .run = lineEdit, .args = .{LineEdit.join} },
         .{ .title = "Delete Line", .sel = "deleteLine:", .key = "k", .mods = objc.cmd_key | objc.shift_key, .to = .view, .run = lineEdit, .args = .{LineEdit.delete} },
+        .{ .sep = true },
+        .{ .title = "Jump to Matching Bracket", .sel = "jumpBracket:", .key = "m", .mods = objc.ctrl_key, .to = .view, .run = jumpBracket },
+        .{ .title = "Expand Selection", .sel = "expandSelection:", .key = "\u{F703}", .mods = objc.ctrl_key | objc.shift_key, .to = .view, .run = growSelection, .args = .{true} },
+        .{ .title = "Shrink Selection", .sel = "shrinkSelection:", .key = "\u{F702}", .mods = objc.ctrl_key | objc.shift_key, .to = .view, .run = growSelection, .args = .{false} },
+        .{ .sep = true },
+        .{ .title = "Add Next Occurrence", .sel = "addNextOccurrence:", .key = "g", .mods = objc.ctrl_key | objc.cmd_key, .to = .view, .run = addOccurrence },
+        .{ .title = "Select All Occurrences", .sel = "selectAllOccurrences:", .key = "g", .mods = objc.ctrl_key | objc.shift_key | objc.cmd_key, .to = .view, .run = allOccurrences },
+        .{ .title = "Add Caret Above", .sel = "addCaretAbove:", .key = "\u{F700}", .mods = objc.ctrl_key | objc.opt_key, .to = .view, .run = addCaretRow, .args = .{false} },
+        .{ .title = "Add Caret Below", .sel = "addCaretBelow:", .key = "\u{F701}", .mods = objc.ctrl_key | objc.opt_key, .to = .view, .run = addCaretRow, .args = .{true} },
+        .{ .sep = true },
+        // Its keys work only while a Markdown file has them (`validate`).
+        .{ .menu = "Markdown", .items = .{
+            .{ .title = "Bold", .sel = "markdownBold:", .key = "b", .mods = objc.cmd_key, .to = .view, .run = markdownWrap, .args = .{"**"}, .markdown = true },
+            .{ .title = "Italic", .sel = "markdownItalic:", .key = "i", .mods = objc.cmd_key, .to = .view, .run = markdownWrap, .args = .{"*"}, .markdown = true },
+            .{ .title = "Inline Code", .sel = "markdownCode:", .key = "e", .mods = objc.cmd_key, .to = .view, .run = markdownWrap, .args = .{"`"}, .markdown = true },
+            .{ .title = "Toggle Task", .sel = "toggleMarkdownTask:", .key = "\r", .mods = objc.cmd_key, .to = .view, .run = markdownTask, .markdown = true },
+        } },
+        .{ .menu = "Transform", .items = .{
+            .{ .title = "Sort Lines Ascending", .sel = "sortLinesAsc:", .to = .view, .run = sortBlock, .args = .{editor.SortMode.asc} },
+            .{ .title = "Sort Lines Descending", .sel = "sortLinesDesc:", .to = .view, .run = sortBlock, .args = .{editor.SortMode.desc} },
+            .{ .title = "Sort Lines (Ignore Case)", .sel = "sortLinesCI:", .to = .view, .run = sortBlock, .args = .{editor.SortMode.asc_ci} },
+            .{ .title = "Sort Lines Numeric", .sel = "sortLinesNum:", .to = .view, .run = sortBlock, .args = .{editor.SortMode.numeric} },
+            .{ .title = "Remove Duplicate Lines", .sel = "dedupeLines:", .to = .view, .run = dedupeBlock },
+            .{ .sep = true },
+            .{ .title = "Uppercase", .sel = "caseUpper:", .to = .view, .run = caseTo, .args = .{editor.CaseMode.upper} },
+            .{ .title = "Lowercase", .sel = "caseLower:", .to = .view, .run = caseTo, .args = .{editor.CaseMode.lower} },
+            .{ .title = "Title Case", .sel = "caseTitle:", .to = .view, .run = caseTo, .args = .{editor.CaseMode.title} },
+        } },
     } },
     .{ .menu = "View", .items = .{
         .{ .title = "Command Palette…", .sel = "commandPalette:", .key = "k", .mods = objc.cmd_key, .to = .view, .run = startPrompt, .args = .{Mode.command} },
         .{ .title = "Markdown Preview", .sel = "markdownPreview:", .key = "m", .mods = objc.cmd_key | objc.shift_key, .to = .view, .run = markdownPreview },
         .{ .sep = true },
-        .{ .title = "Font…", .sel = "orderFrontFontPanel:", .key = "t", .mods = objc.cmd_key | objc.shift_key, .to = .fonts },
+        .{ .title = "Font…", .sel = "orderFrontFontPanel:", .key = "t", .mods = objc.cmd_key | objc.opt_key, .to = .fonts },
         .{ .title = "Bigger", .sel = "zoomIn:", .key = "=", .mods = objc.cmd_key, .to = .app, .run = zoom, .args = .{1} },
         // ⌘+ arrives as ⇧⌘=, which the item above doesn't match.
         .{ .title = "Bigger", .sel = "zoomIn:", .key = "+", .mods = objc.cmd_key, .hidden = true },
@@ -11927,9 +14481,23 @@ const menu_bar = .{
         .{ .menu = "Language", .items = .{
             .{ .langs = true, .sel = "pickLanguage:", .check = .language },
         } },
+        .{ .menu = "Folding", .items = .{
+            .{ .title = "Toggle Fold", .sel = "toggleFold:", .key = "f", .mods = objc.ctrl_key | objc.opt_key, .to = .view, .run = foldCmd, .args = .{FoldOp.toggle} },
+            .{ .title = "Fold", .sel = "foldLine:", .key = "[", .mods = objc.ctrl_key | objc.opt_key, .to = .view, .run = foldCmd, .args = .{FoldOp.shut} },
+            .{ .title = "Unfold", .sel = "unfoldLine:", .key = "]", .mods = objc.ctrl_key | objc.opt_key, .to = .view, .run = foldCmd, .args = .{FoldOp.open} },
+            .{ .sep = true },
+            .{ .title = "Fold All", .sel = "foldAll:", .to = .view, .run = foldAll },
+            .{ .title = "Unfold All", .sel = "unfoldAll:", .to = .view, .run = unfoldAll },
+        } },
+        .{ .sep = true },
+        .{ .title = "Compare with Other Card", .sel = "compareOtherCard:", .to = .view, .run = compareOtherCard },
+        .{ .title = "Next Change", .sel = "nextDiffHunk:", .key = "\u{F701}", .mods = objc.ctrl_key | objc.cmd_key, .to = .view, .run = diffJump, .args = .{false} },
+        .{ .title = "Previous Change", .sel = "prevDiffHunk:", .key = "\u{F700}", .mods = objc.ctrl_key | objc.cmd_key, .to = .view, .run = diffJump, .args = .{true} },
+        .{ .title = "Clear Comparison", .sel = "clearDiff:", .to = .view, .run = clearDiff },
         .{ .sep = true },
         .{ .title = "Split Right", .sel = "splitRight:", .key = "d", .mods = objc.cmd_key, .to = .view, .run = split, .args = .{false} },
         .{ .title = "Split Down", .sel = "splitDown:", .key = "d", .mods = objc.cmd_key | objc.shift_key, .to = .view, .run = split, .args = .{true} },
+        .{ .title = "Duplicate View in Split", .sel = "duplicateView:", .to = .view, .run = mirrorView },
         .{ .title = "Next Card", .sel = "nextCard:", .key = "]", .mods = objc.cmd_key, .to = .view, .run = stepCard, .args = .{1} },
         .{ .title = "Previous Card", .sel = "previousCard:", .key = "[", .mods = objc.cmd_key, .to = .view, .run = stepCard, .args = .{-1} },
         .{ .title = "Card Left", .sel = "focusCardLeft:", .key = "\u{F702}", .mods = objc.cmd_key | objc.opt_key, .to = .view, .run = focusToward, .args = .{Zone.left} },
@@ -12065,7 +14633,8 @@ pub fn bindApp(d: objc.ClassBuilder) void {
     bind(menu_bar, .app, d);
 }
 
-const Rule = struct { check: ?Check, grey: bool };
+/// A command's checkmark and greying, and whether it works only in Markdown.
+const Rule = struct { check: ?Check, grey: bool, markdown: bool };
 
 /// The checkmark and greying rule of the command with selector `name`.
 fn ruleFor(comptime entries: anytype, name: []const u8) ?Rule {
@@ -12073,8 +14642,8 @@ fn ruleFor(comptime entries: anytype, name: []const u8) ?Rule {
         const T = @TypeOf(e);
         if (@hasField(T, "items")) {
             if (ruleFor(e.items, name)) |r| return r;
-        } else if (comptime (@hasField(T, "check") or @hasField(T, "grey"))) {
-            if (std.mem.eql(u8, e.sel, name)) return .{ .check = pluck(?Check, e, "check", null), .grey = pluck(bool, e, "grey", false) };
+        } else if (comptime (@hasField(T, "check") or @hasField(T, "grey") or @hasField(T, "markdown"))) {
+            if (std.mem.eql(u8, e.sel, name)) return .{ .check = pluck(?Check, e, "check", null), .grey = pluck(bool, e, "grey", false), .markdown = pluck(bool, e, "markdown", false) };
         }
     }
     return null;
@@ -12106,10 +14675,15 @@ fn checked(c: Check, tag: usize) bool {
 /// the one picked by hand, or the family's first name for a detected one.
 fn langPicked(tag: usize) bool {
     const d = keyDoc() orelse return false;
+    return langIs(&d.file, tag);
+}
+
+/// Whether page `p` shows in language `tag` of `syntax.languages`.
+fn langIs(p: *const Page, tag: usize) bool {
     if (tag >= syntax.languages.len) return false;
-    if (d.file.lang_i) |i| return tag == i;
+    if (p.lang_i) |i| return tag == i;
     const l = syntax.languages[tag];
-    return l.lang == d.file.lang and std.mem.eql(u8, l.name, syntax.nameOf(d.file.lang));
+    return l.lang == p.lang and std.mem.eql(u8, l.name, syntax.nameOf(p.lang));
 }
 
 /// Whether a menu item shows a checkmark now, whether or not its menu was opened.
@@ -12129,6 +14703,11 @@ fn greyed(it: Id) bool {
 /// Late-Night has set, with a tooltip that says why and how to get it back.
 pub fn validate(_: Id, _: Sel, it: Id) callconv(.c) bool {
     const r = ruleOf(it) orelse return true;
+    // Edit > Markdown works, and takes its keys, only while a Markdown file has the keys.
+    if (r.markdown) {
+        const d = keyDoc() orelse return false;
+        return d.mode == .edit and d.file.lang.markdown;
+    }
     if (r.check) |c| {
         const tag: usize = @intCast(msg(isize, it, "tag", .{}));
         msg(void, it, "setState:", .{@as(isize, @intFromBool(checked(c, tag)))});
@@ -12209,11 +14788,13 @@ pub fn setup() void {
     c.method("tabNewWindow:", tabAction(tabOut, .{}), "v@:@");
     c.method("tabSplitRight:", tabAction(splitTab, .{Zone.right}), "v@:@");
     c.method("tabSplitDown:", tabAction(splitTab, .{Zone.bottom}), "v@:@");
+    c.method("tabMirror:", tabAction(mirrorSplit, .{}), "v@:@");
     c.method("otherMouseDown:", @ptrCast(&otherMouseDown), "v@:@");
     c.method("endDissolve:", @ptrCast(&endDissolve), "v@:@");
     c.method("pickTab:", @ptrCast(&pickTab), "v@:@");
     c.method("jumpTab:", @ptrCast(&jumpTab), "v@:@");
     c.method("pickLanguage:", @ptrCast(&pickLanguage), "v@:@");
+    c.method("statusPick:", @ptrCast(&statusPick), "v@:@");
     // The View menu's Language picks check the key card's language.
     c.method("validateMenuItem:", @ptrCast(&validate), "c@:@");
     c.method("menuDidClose:", @ptrCast(&menuDidClose), "v@:@");

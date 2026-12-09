@@ -46,5 +46,6 @@ pub fn build(b: *std.Build) void {
         .filters = b.option([]const []const u8, "test-filter", "Run tests whose names contain a filter") orelse &.{},
     });
     tests.root_module.linkSystemLibrary("objc", .{});
+    tests.root_module.linkFramework("Foundation", .{});
     b.step("test", "Run the editing tests").dependOn(&b.addRunArtifact(tests).step);
 }
